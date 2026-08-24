@@ -33,3 +33,12 @@ def parse_srt(text: str) -> list[Cue]:
         text_body = "\n".join(lines[1:]).strip()
         cues.append(Cue(parse_timestamp(start_raw), parse_timestamp(end_raw), text_body, index))
     return cues
+
+
+def write_srt(cues: Iterable[Cue]) -> str:
+    """Serialise cues to SRT, renumbering from 1."""
+    blocks = [
+        f"{i}\n{format_timestamp(cue.start)} --> {format_timestamp(cue.end)}\n{cue.text}"
+        for i, cue in enumerate(cues, start=1)
+    ]
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
