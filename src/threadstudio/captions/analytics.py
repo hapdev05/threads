@@ -11,13 +11,18 @@ from .cue import Cue
 class CaptionStats:
     cue_count: int
     empty_count: int
+    total_duration_ms: int
+    mean_duration_ms: float | None
 
 
 def analyze(cues: Iterable[Cue]) -> CaptionStats:
     """Summarize a track without changing its order or editing the cues."""
     track = list(cues)
     count = len(track)
+    total = sum(cue.duration for cue in track)
     return CaptionStats(
         cue_count=count,
         empty_count=sum(not cue.text.strip() for cue in track),
+        total_duration_ms=total,
+        mean_duration_ms=round(total / count, 2) if count else None,
     )
