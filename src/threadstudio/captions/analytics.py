@@ -13,6 +13,8 @@ class CaptionStats:
     empty_count: int
     total_duration_ms: int
     mean_duration_ms: float | None
+    word_count: int
+    character_count: int
 
 
 def analyze(cues: Iterable[Cue]) -> CaptionStats:
@@ -25,4 +27,6 @@ def analyze(cues: Iterable[Cue]) -> CaptionStats:
         empty_count=sum(not cue.text.strip() for cue in track),
         total_duration_ms=total,
         mean_duration_ms=round(total / count, 2) if count else None,
+        word_count=sum(len(cue.text.split()) for cue in track),
+        character_count=sum(len(cue.text.replace("\n", "")) for cue in track),
     )
