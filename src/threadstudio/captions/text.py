@@ -47,3 +47,36 @@ def balance_lines(text: str, max_width: int = 42) -> list[str]:
             if best is None or score < best[0]:
                 best = (score, [top, bottom])
     return best[1] if best else wrap_text(text, max_width)
+
+
+_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>|\{\\[^}]*\}")
+_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\uFE0F\u200D]"
+)
+
+
+def strip_tags(text: str) -> str:
+    """Remove HTML-ish tags (<i>, <font ...>) and ASS override blocks ({\\b1})."""
+    return _TAG_RE.sub("", text)
+
+
+def strip_emoji(text: str) -> str:
+    return _EMOJI_RE.sub("", text)
+
+
+def normalize_text(
+    text: str,
+    *,
+    nfc: bool = True,
+    remove_tags: bool = True,
+    remove_emoji: bool = False,
+) -> str:
+    """Clean cue text: NFC (important for Vietnamese diacritics), tags, spacing."""
+    if nfc:
+        text = unicodedata.normalize("NFC", text)
+    if remove_tags:
+        text = strip_tags(text)
+    if remove_emoji:
+        text = strip_emoji(text)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
