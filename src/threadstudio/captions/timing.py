@@ -25,3 +25,52 @@ def scale(cues: Iterable[Cue], factor: float) -> list[Cue]:
 def clamp(cues: Iterable[Cue], max_ms: int) -> list[Cue]:
     """Drop cues starting after ``max_ms`` and trim the ones crossing it."""
     return [cue.copy(end=min(cue.end, max_ms)) for cue in cues if cue.start < max_ms]
+
+
+def merge_short(
+    cues: Iterable[Cue],
+    min_duration_ms: int = 700,
+    max_gap_ms: int = 200,
+    max_chars: int = 84,
+) -> list[Cue]:
+    """Join flash-length cues with their neighbour when the gap is small."""
+    out: list[Cue] = []
+    for cue in cues:
+        if out:
+            prev = out[-1]
+            gap = cue.start - prev.end
+            combined = f"{prev.text} {cue.text}"
+            too_short = prev.duration < min_duration_ms or cue.duration < min_duration_ms
+            if too_short and 0 <= gap <= max_gap_ms and len(combined) <= max_chars:
+                out[-1] = prev.copy(end=cue.end, text=combined)
+                continue
+        out.append(cue)
+    return reindex(out)
+
+
+def split_long(cues: Iterable[Cue], max_chars: int = 84) -> list[Cue]:
+    """Split cues whose text exceeds ``max_chars``; time is shared by text length."""
+    out: list[Cue] = []
+    for cue in cues:
+        if len(cue.text) <= max_chars:
+            out.append(cue)
+            continue
+        chunks: list[str] = []
+        current = ""
+        for word in cue.text.split():
+            candidate = f"{current} {word}" if current else word
+            if len(candidate) > max_chars and current:
+                chunks.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        total = sum(len(chunk) for chunk in chunks)
+        cursor = cue.start
+        for i, chunk in enumerate(chunks):
+            last = i == len(chunks) - 1
+            end = cue.end if last else cursor + round(cue.duration * len(chunk) / total)
+            out.append(cue.copy(start=cursor, end=end, text=chunk))
+            cursor = end
+    return reindex(out)
