@@ -74,3 +74,14 @@ def split_long(cues: Iterable[Cue], max_chars: int = 84) -> list[Cue]:
             out.append(cue.copy(start=cursor, end=end, text=chunk))
             cursor = end
     return reindex(out)
+
+
+def fix_overlaps(cues: Iterable[Cue], min_gap_ms: int = 0) -> list[Cue]:
+    """Sort cues and trim each one so it ends ``min_gap_ms`` before the next starts."""
+    out: list[Cue] = []
+    for cue in sorted(cues, key=lambda c: (c.start, c.end)):
+        if out and cue.start < out[-1].end + min_gap_ms:
+            prev = out[-1]
+            out[-1] = prev.copy(end=max(prev.start, cue.start - min_gap_ms))
+        out.append(cue)
+    return reindex(out)
