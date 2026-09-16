@@ -1,6 +1,7 @@
 """Summary metrics for subtitle tracks. All times are in milliseconds."""
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -18,6 +19,7 @@ class CaptionStats:
     character_count: int
     mean_cps: float | None
     fast_count: int
+    duplicate_count: int
 
 
 def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
@@ -29,6 +31,9 @@ def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
     speeds = [chars_per_second(cue) for cue in track]
     # Zero-duration text can be infinitely fast. Exclude it from the mean.
     finite = [speed for speed, cue in zip(speeds, track) if cue.duration > 0]
+
+    normalized = (unicodedata.normalize("NFC", " ".join(cue.text.split()).casefold()) for cue in track)
+    nonempty = [text for text in normalized if text]
     return CaptionStats(
         cue_count=count,
         empty_count=sum(not cue.text.strip() for cue in track),
@@ -38,4 +43,5 @@ def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
         character_count=sum(len(cue.text.replace("\n", "")) for cue in track),
         mean_cps=round(sum(finite) / len(finite), 2) if finite else None,
         fast_count=sum(speed > rules.max_cps for speed in speeds),
+        duplicate_count=len(nonempty) - len(set(nonempty)),
     )
