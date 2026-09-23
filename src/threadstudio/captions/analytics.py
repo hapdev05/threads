@@ -20,6 +20,9 @@ class CaptionStats:
     mean_cps: float | None
     fast_count: int
     duplicate_count: int
+    gap_count: int
+    total_gap_ms: int
+    longest_gap_ms: int
 
 
 def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
@@ -34,6 +37,16 @@ def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
 
     normalized = (unicodedata.normalize("NFC", " ".join(cue.text.split()).casefold()) for cue in track)
     nonempty = [text for text in normalized if text]
+
+    # Keep the furthest end so nested cues cannot create phantom gaps.
+    gaps = []
+    end = None
+    for cue in sorted(track, key=lambda item: item.start):
+        if cue.duration == 0:
+            continue
+        if end is not None and cue.start > end:
+            gaps.append(cue.start - end)
+        end = cue.end if end is None else max(end, cue.end)
     return CaptionStats(
         cue_count=count,
         empty_count=sum(not cue.text.strip() for cue in track),
@@ -44,4 +57,7 @@ def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
         mean_cps=round(sum(finite) / len(finite), 2) if finite else None,
         fast_count=sum(speed > rules.max_cps for speed in speeds),
         duplicate_count=len(nonempty) - len(set(nonempty)),
+        gap_count=len(gaps),
+        total_gap_ms=sum(gaps),
+        longest_gap_ms=max(gaps, default=0),
     )
