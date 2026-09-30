@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from .cue import Cue
-from .validate import Rules, chars_per_second
+from .validate import Rules, chars_per_second, validate
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,8 @@ class CaptionStats:
     gap_count: int
     total_gap_ms: int
     longest_gap_ms: int
+    flagged_count: int
+    quality_percent: float | None
 
 
 def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
@@ -47,6 +49,9 @@ def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
         if end is not None and cue.start > end:
             gaps.append(cue.start - end)
         end = cue.end if end is None else max(end, cue.end)
+
+    # One cue may trigger several rules. Count it once for the pass rate.
+    flagged = {issue.index for issue in validate(track, rules)}
     return CaptionStats(
         cue_count=count,
         empty_count=sum(not cue.text.strip() for cue in track),
@@ -60,4 +65,6 @@ def analyze(cues: Iterable[Cue], rules: Rules | None = None) -> CaptionStats:
         gap_count=len(gaps),
         total_gap_ms=sum(gaps),
         longest_gap_ms=max(gaps, default=0),
+        flagged_count=len(flagged),
+        quality_percent=round(100 * (count - len(flagged)) / count, 2) if count else None,
     )
