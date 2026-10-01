@@ -47,3 +47,11 @@ def from_tts_durations(cue: Cue, durations_ms: Sequence[int]) -> list[Word]:
 def to_ass_karaoke(words: Sequence[Word]) -> str:
     r"""Encode words as ``{\kNN}word`` tags (NN in centiseconds)."""
     return " ".join(f"{{\\k{max(1, round((w.end - w.start) / 10))}}}{w.text}" for w in words)
+
+
+def words_for(cue: Cue) -> list[Word]:
+    """Word timings from ``meta['words']`` (list of [text, start, end]) or estimated."""
+    raw = cue.meta.get("words")
+    if raw:
+        return [Word(str(t), int(s), int(e)) for t, s, e in raw]
+    return distribute_words(cue)

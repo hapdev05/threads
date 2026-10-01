@@ -83,13 +83,22 @@ def write_ass(
     style: AssStyle | None = None,
     width: int = 1080,
     height: int = 1920,
+    *,
+    karaoke: bool = False,
 ) -> str:
-    """Render cues as an .ass script (defaults to a 9:16 vertical canvas)."""
+    """Render cues as an .ass script (defaults to a 9:16 vertical canvas).
+
+    With ``karaoke=True`` each word is highlighted in ``style.secondary`` as it is
+    spoken, using ``meta['words']`` timings when present.
+    """
+    from .karaoke import to_ass_karaoke, words_for
+
     style = style or AssStyle()
     lines = _header(style, width, height)
     for cue in cues:
+        body = to_ass_karaoke(words_for(cue)) if karaoke else escape_ass_text(cue.text)
         lines.append(
             f"Dialogue: 0,{format_ass_time(cue.start)},{format_ass_time(cue.end)},"
-            f"{style.name},,0,0,0,,{escape_ass_text(cue.text)}"
+            f"{style.name},,0,0,0,,{body}"
         )
     return "\n".join(lines) + "\n"
