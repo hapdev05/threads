@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import shlex
+import subprocess
 import sys
 from typing import Sequence
 
+from .batch import convert_dir
+from .ffmpeg import build_burn_command
 from .formats import WRITERS, load, save
 from .timing import fix_overlaps, scale, shift
 from .validate import Rules, validate
@@ -34,6 +38,25 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 1 if issues else 0
 
 
+def _cmd_batch(args: argparse.Namespace) -> int:
+    results = convert_dir(args.src, args.dst, args.to, workers=args.workers)
+    failed = [r for r in results if not r.ok]
+    for r in failed:
+        print(f"FAIL {r.source}: {r.error}", file=sys.stderr)
+    print(f"converted {len(results) - len(failed)}/{len(results)} file(s)")
+    return 1 if failed else 0
+
+
+def _cmd_burn(args: argparse.Namespace) -> int:
+    cmd = build_burn_command(
+        args.video, args.subtitles, args.output, crf=args.crf, encoder=args.encoder
+    )
+    if args.dry_run:
+        print(shlex.join(cmd))
+        return 0
+    return subprocess.call(cmd)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="captions", description="Subtitle toolkit")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -56,6 +79,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cps", type=float, default=17.0)
     p.add_argument("--max-width", type=int, default=42)
     p.set_defaults(func=_cmd_validate)
+
+    p = sub.add_parser("batch", help="convert a whole folder")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p.add_argument("--to", choices=sorted(WRITERS), default="srt")
+    p.add_argument("--workers", type=int, default=4)
+    p.set_defaults(func=_cmd_batch)
+
+    p = sub.add_parser("burn", help="hard-sub captions into a video with ffmpeg")
+    p.add_argument("video")
+    p.add_argument("subtitles")
+    p.add_argument("output")
+    p.add_argument("--crf", type=int, default=20)
+    p.add_argument("--encoder", help="e.g. h264_nvenc")
+    p.add_argument("--dry-run", action="store_true", help="print the command only")
+    p.set_defaults(func=_cmd_burn)
     return parser
 
 
