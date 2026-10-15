@@ -1,0 +1,107 @@
+"""Command line interface: ``python -m threadstudio.captions``."""
+from __future__ import annotations
+
+import argparse
+import shlex
+import subprocess
+import sys
+from typing import Sequence
+
+from .batch import convert_dir
+from .ffmpeg import build_burn_command
+from .formats import WRITERS, load, save
+from .timing import fix_overlaps, scale, shift
+from .validate import Rules, validate
+
+
+def _cmd_convert(args: argparse.Namespace) -> int:
+    cues = load(args.input)
+    save(cues, args.output, args.to)
+    print(f"wrote {len(cues)} cues -> {args.output}")
+    return 0
+
+
+def _cmd_shift(args: argparse.Namespace) -> int:
+    cues = load(args.input)
+    if args.scale != 1.0:
+        cues = scale(cues, args.scale)
+    cues = fix_overlaps(shift(cues, args.ms))
+    save(cues, args.output or args.input)
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    issues = validate(load(args.input), Rules(max_cps=args.max_cps, max_line_width=args.max_width))
+    for issue in issues:
+        print(f"#{issue.index:<4} {issue.code:<15} {issue.message}")
+    print(f"{len(issues)} issue(s)")
+    return 1 if issues else 0
+
+
+def _cmd_batch(args: argparse.Namespace) -> int:
+    results = convert_dir(args.src, args.dst, args.to, workers=args.workers)
+    failed = [r for r in results if not r.ok]
+    for r in failed:
+        print(f"FAIL {r.source}: {r.error}", file=sys.stderr)
+    print(f"converted {len(results) - len(failed)}/{len(results)} file(s)")
+    return 1 if failed else 0
+
+
+def _cmd_burn(args: argparse.Namespace) -> int:
+    cmd = build_burn_command(
+        args.video, args.subtitles, args.output, crf=args.crf, encoder=args.encoder
+    )
+    if args.dry_run:
+        print(shlex.join(cmd))
+        return 0
+    return subprocess.call(cmd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="captions", description="Subtitle toolkit")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("convert", help="convert between srt/vtt/json/ass")
+    p.add_argument("input")
+    p.add_argument("output")
+    p.add_argument("--to", choices=sorted(WRITERS), help="force output format")
+    p.set_defaults(func=_cmd_convert)
+
+    p = sub.add_parser("shift", help="shift/scale timings")
+    p.add_argument("input")
+    p.add_argument("--ms", type=int, default=0, help="offset in milliseconds")
+    p.add_argument("--scale", type=float, default=1.0, help="time scale factor")
+    p.add_argument("-o", "--output", help="output file (default: in place)")
+    p.set_defaults(func=_cmd_shift)
+
+    p = sub.add_parser("validate", help="report reading-speed and layout issues")
+    p.add_argument("input")
+    p.add_argument("--max-cps", type=float, default=17.0)
+    p.add_argument("--max-width", type=int, default=42)
+    p.set_defaults(func=_cmd_validate)
+
+    p = sub.add_parser("batch", help="convert a whole folder")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p.add_argument("--to", choices=sorted(WRITERS), default="srt")
+    p.add_argument("--workers", type=int, default=4)
+    p.set_defaults(func=_cmd_batch)
+
+    p = sub.add_parser("burn", help="hard-sub captions into a video with ffmpeg")
+    p.add_argument("video")
+    p.add_argument("subtitles")
+    p.add_argument("output")
+    p.add_argument("--crf", type=int, default=20)
+    p.add_argument("--encoder", help="e.g. h264_nvenc")
+    p.add_argument("--dry-run", action="store_true", help="print the command only")
+    p.set_defaults(func=_cmd_burn)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
