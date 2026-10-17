@@ -35,3 +35,12 @@ def test_cue_validation_and_shift():
     assert (moved.start, moved.end) == (0, 500)
     moved.meta["speaker"] = "b"
     assert cue.meta["speaker"] == "a"
+
+
+
+def test_public_api_is_importable():
+    import threadstudio.captions as captions
+
+    assert captions.__version__
+    missing = [name for name in captions.__all__ if not hasattr(captions, name)]
+    assert missing == []
