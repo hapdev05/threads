@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Sequence
 
 from .align import cues_from_segments, segments_from_manifest
+from .analytics import analyze
 from .batch import convert_dir
 from .ffmpeg import build_burn_command
 from .formats import WRITERS, detect_format, load, save
 from .presets import PRESETS, canvas_for, get_preset
+from .report import to_csv, to_json, to_text
 from .timing import fix_overlaps, scale, shift
 from .validate import Rules, validate
 
@@ -54,6 +56,26 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(f"#{issue.index:<4} {issue.code:<15} {issue.message}")
     print(f"{len(issues)} issue(s)")
     return 1 if issues else 0
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    source = Path(args.input)
+    try:
+        output = Path(args.output) if args.output else None
+        if output and output.exists() and source.samefile(output):
+            print("analyze: output would overwrite the input", file=sys.stderr)
+            return 2
+        stats = analyze(load(source))
+        render = {"text": to_text, "json": to_json, "csv": to_csv}[args.format]
+        result = render(stats)
+        if output:
+            output.write_text(result, encoding="utf-8", newline="")
+        else:
+            sys.stdout.write(result)
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, OverflowError) as exc:
+        print(f"analyze: {exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def _cmd_align(args: argparse.Namespace) -> int:
@@ -109,6 +131,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cps", type=float, default=17.0)
     p.add_argument("--max-width", type=int, default=42)
     p.set_defaults(func=_cmd_validate)
+
+    p = sub.add_parser("analyze", help="summarize a subtitle track and its quality")
+    p.add_argument("input", help="SRT, VTT or JSON subtitle file")
+    p.add_argument("--format", choices=("text", "json", "csv"), default="text")
+    p.add_argument("-o", "--output", help="report path (default: stdout)")
+    p.set_defaults(func=_cmd_analyze)
 
     p = sub.add_parser("align", help="build captions from a TTS clip manifest")
     p.add_argument("manifest", help="JSON list of {text, audio|duration_ms}")
