@@ -39,3 +39,13 @@ def test_cli_batch_and_burn(tmp_path, capsys):
     assert main(["burn", "v.mp4", "s.ass", "o.mp4", "--encoder", "h264_nvenc", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "h264_nvenc" in out and "ass=" in out
+
+
+
+def test_convert_with_preset(tmp_path, capsys):
+    src = save([Cue(0, 1000, "xin chào")], tmp_path / "p.srt")
+    assert main(["convert", str(src), str(tmp_path / "p.ass"), "--preset", "tiktok", "--karaoke"]) == 0
+    text = (tmp_path / "p.ass").read_text(encoding="utf-8")
+    assert "Style: TikTok,Be Vietnam Pro,72," in text
+    assert "{\\k" in text
+    assert main(["convert", str(src), str(tmp_path / "p.vtt"), "--preset", "tiktok"]) == 2

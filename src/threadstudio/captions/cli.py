@@ -9,14 +9,29 @@ from typing import Sequence
 
 from .batch import convert_dir
 from .ffmpeg import build_burn_command
-from .formats import WRITERS, load, save
+from .formats import WRITERS, detect_format, load, save
+from .presets import PRESETS, canvas_for, get_preset
 from .timing import fix_overlaps, scale, shift
 from .validate import Rules, validate
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
     cues = load(args.input)
-    save(cues, args.output, args.to)
+    fmt = args.to or detect_format(filename=args.output)
+    options: dict = {}
+    if args.preset or args.karaoke:
+        if fmt != "ass":
+            print("--preset/--karaoke only apply to .ass output", file=sys.stderr)
+            return 2
+        preset = args.preset or "tiktok"
+        width, height = canvas_for(preset)
+        options = {
+            "style": get_preset(preset),
+            "width": width,
+            "height": height,
+            "karaoke": args.karaoke,
+        }
+    save(cues, args.output, fmt, **options)
     print(f"wrote {len(cues)} cues -> {args.output}")
     return 0
 
@@ -65,6 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("input")
     p.add_argument("output")
     p.add_argument("--to", choices=sorted(WRITERS), help="force output format")
+    p.add_argument("--preset", choices=sorted(PRESETS), help="ASS style preset")
+    p.add_argument("--karaoke", action="store_true", help="word-by-word highlight (ASS)")
     p.set_defaults(func=_cmd_convert)
 
     p = sub.add_parser("shift", help="shift/scale timings")
