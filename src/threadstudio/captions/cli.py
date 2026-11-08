@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 from typing import Sequence
 
+from .align import cues_from_segments, segments_from_manifest
 from .batch import convert_dir
 from .ffmpeg import build_burn_command
 from .formats import WRITERS, detect_format, load, save
@@ -53,6 +56,16 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 1 if issues else 0
 
 
+def _cmd_align(args: argparse.Namespace) -> int:
+    manifest = Path(args.manifest)
+    items = json.loads(manifest.read_text(encoding="utf-8"))
+    segments = segments_from_manifest(items, manifest.parent)
+    cues = cues_from_segments(segments, default_pause_ms=args.pause)
+    save(cues, args.output)
+    print(f"wrote {len(cues)} cues -> {args.output}")
+    return 0
+
+
 def _cmd_batch(args: argparse.Namespace) -> int:
     results = convert_dir(args.src, args.dst, args.to, workers=args.workers)
     failed = [r for r in results if not r.ok]
@@ -96,6 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cps", type=float, default=17.0)
     p.add_argument("--max-width", type=int, default=42)
     p.set_defaults(func=_cmd_validate)
+
+    p = sub.add_parser("align", help="build captions from a TTS clip manifest")
+    p.add_argument("manifest", help="JSON list of {text, audio|duration_ms}")
+    p.add_argument("output")
+    p.add_argument("--pause", type=int, default=250, help="default gap between clips (ms)")
+    p.set_defaults(func=_cmd_align)
 
     p = sub.add_parser("batch", help="convert a whole folder")
     p.add_argument("src")
