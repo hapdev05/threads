@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -141,8 +143,24 @@ class AppSettings:
 
     def save(self, path: Path | None = None) -> None:
         cfg_path = path or (project_root() / "user_data" / "settings.json")
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        write_settings(cfg_path, self.to_dict())
+
+
+def write_settings(path: Path, data: dict[str, Any]) -> None:
+    """Replace a JSON file only after serialization and flush succeed."""
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".settings-", delete=False
+    )
+    try:
+        with temp:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 def _default_presets(sample_root: Path) -> list[PresetProfile]:
