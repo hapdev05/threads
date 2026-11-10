@@ -30,3 +30,13 @@ class SettingsStore:
         settings = self.read()
         write_settings(self.backup_path, {"version": 1, "settings": settings.to_dict()})
         return self.backup_path
+
+    def restore(self) -> None:
+        snapshot = _read(self.backup_path)
+        data = snapshot.get("settings")
+        if snapshot.get("version") != 1 or not isinstance(data, dict):
+            raise ValueError("Invalid backup format")
+        if not AppSettings.defaults().to_dict().keys() <= data.keys():
+            raise ValueError("Incomplete backup")
+        settings = AppSettings.from_dict(data, strict=True)
+        settings.save(self.path)
