@@ -69,3 +69,41 @@ python -m threadstudio.captions align manifest.json ep1.srt --pause 250
 ```bash
 pytest tests/test_captions_*.py
 ```
+
+## Caption analytics
+
+Run a read-only check on an SRT, WebVTT or caption JSON file. Use
+`validate` when you need individual cue numbers and messages.
+
+```bash
+python -m threadstudio.captions analyze episode.srt
+python -m threadstudio.captions analyze episode.vtt --format json -o stats.json
+python -m threadstudio.captions analyze episode.srt --format csv -o stats.csv
+```
+
+Without `-o`, the report goes to stdout. Use a separate output path.
+A successful report exits with 0 even when cues have issues. Input and
+output errors return 2. Existing report files are replaced.
+
+```python
+from threadstudio.captions import load
+from threadstudio.captions.analytics import analyze
+from threadstudio.captions.validate import Rules
+
+stats = analyze(load("episode.srt"), Rules(max_cps=20))
+print(stats.flagged_count, stats.quality_percent)
+```
+
+- Quality is the percentage of cues that pass all validation rules in input
+  order. A cue with several issues counts once. Repeated text and gaps are
+  descriptive metrics and do not lower this percentage.
+- Durations sum each cue separately, including overlaps. Gaps are counted
+  between covered intervals, ignoring zero-length cues and leading or trailing
+  silence. All time measurements use milliseconds.
+- Words are whitespace-separated tokens. Characters include spaces but omit
+  line feeds. Mean CPS averages the speeds of positive-duration cues. Text
+  with zero duration still triggers the fast-reading rule.
+- Duplicate count includes each nonempty repetition after the first anywhere
+  in the track, ignoring case, spacing and Unicode composition.
+- Undefined means and percentages appear as `n/a` in text, `null` in JSON,
+  and empty cells in CSV. CSV has a header followed by one summary row.
