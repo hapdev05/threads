@@ -1,0 +1,48 @@
+"""Explicit operations for a local settings file. No GUI dependencies."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .config import AppSettings, project_root, write_settings
+
+
+def _read(path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Expected a nonempty JSON object")
+    return data
+
+
+class SettingsStore:
+    def __init__(self, path: Path | None = None):
+        self.path = path or project_root() / "user_data" / "settings.json"
+        self.backup_path = self.path.with_suffix(self.path.suffix + ".bak")
+
+    def read(self) -> AppSettings:
+        raw = _read(self.path)
+        if not raw.keys() & AppSettings.defaults().to_dict().keys():
+            raise ValueError("No recognized settings")
+        return AppSettings.from_dict(raw, strict=True)
+
+    def backup(self) -> Path:
+        """Keep a full private copy including local credentials."""
+        settings = self.read()
+        write_settings(self.backup_path, {"version": 1, "settings": settings.to_dict()})
+        return self.backup_path
+
+    def restore(self) -> None:
+        snapshot = _read(self.backup_path)
+        data = snapshot.get("settings")
+        if snapshot.get("version") != 1 or not isinstance(data, dict):
+            raise ValueError("Invalid backup format")
+        if not AppSettings.defaults().to_dict().keys() <= data.keys():
+            raise ValueError("Incomplete backup")
+        settings = AppSettings.from_dict(data, strict=True)
+        settings.save(self.path)
+
+    def reset(self) -> None:
+        """Back up an existing valid file before replacing all settings."""
+        if self.path.exists():
+            self.backup()
+        AppSettings.defaults().save(self.path)
