@@ -40,3 +40,9 @@ class SettingsStore:
             raise ValueError("Incomplete backup")
         settings = AppSettings.from_dict(data, strict=True)
         settings.save(self.path)
+
+    def reset(self) -> None:
+        """Back up an existing valid file before replacing all settings."""
+        if self.path.exists():
+            self.backup()
+        AppSettings.defaults().save(self.path)
