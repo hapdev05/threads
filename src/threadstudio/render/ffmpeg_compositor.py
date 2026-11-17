@@ -11,6 +11,7 @@ import wave
 
 import numpy as np
 
+from ..core.ffmpeg_utils import get_ffmpeg_cmd, probe_duration_safe
 from ..core.models import LayoutConfig, MediaConfig, SegmentItem, VideoJob
 
 CANVAS_W = 1080
@@ -23,7 +24,7 @@ AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 def nvenc_available() -> bool:
     """Test whether h264_nvenc actually initializes on an NVIDIA GPU."""
     cmd = [
-        "ffmpeg", "-v", "error",
+        get_ffmpeg_cmd(), "-v", "error",
         "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
         "-c:v", "h264_nvenc", "-f", "null", "-",
     ]
@@ -35,18 +36,7 @@ def nvenc_available() -> bool:
 
 
 def probe_duration(media_path: Path) -> float:
-    cmd = [
-        "ffprobe", "-v", "quiet",
-        "-print_format", "json",
-        "-show_format",
-        str(media_path),
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-        info = json.loads(res.stdout)
-        return float(info["format"]["duration"])
-    except Exception:
-        return 4.0
+    return probe_duration_safe(media_path)
 
 
 def list_media_files(folder: str, exts: set[str]) -> list[Path]:
@@ -215,15 +205,16 @@ def _mix_master_audio(
             mix_labels.append(f"[{lbl}]")
             input_idx += 1
 
+    ffmpeg_bin = get_ffmpeg_cmd()
     if len(mix_labels) == 1:
-        cmd = ["ffmpeg", "-y", *inputs, "-c:a", "pcm_s16le", "-t", f"{total_dur:.3f}", str(out_wav)]
+        cmd = [ffmpeg_bin, "-y", *inputs, "-c:a", "pcm_s16le", "-t", f"{total_dur:.3f}", str(out_wav)]
     else:
         n_in = len(mix_labels)
         filter_parts.append(
             f"{''.join(mix_labels)}amix=inputs={n_in}:duration=first:dropout_transition=0:normalize=0[aout]"
         )
         cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin, "-y",
             *inputs,
             "-filter_complex", ";".join(filter_parts),
             "-map", "[aout]",
@@ -283,7 +274,7 @@ def _build_sub_video_reel(
 
     filter_str = ";".join(norm_chains) + f";{''.join(concat_ins)}concat=n={len(picked)}:v=1:a=0[vsub]"
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_cmd(), "-y",
         *inputs,
         "-filter_complex", filter_str,
         "-map", "[vsub]",
@@ -368,7 +359,7 @@ def _run_ffmpeg_compositor(
     )
 
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_cmd(), "-y",
         *inputs,
         "-filter_complex", ";".join(chains),
         "-map", "[vfinal]",

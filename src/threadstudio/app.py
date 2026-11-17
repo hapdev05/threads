@@ -13,11 +13,13 @@ from fluent_blue.compatibility.qt import QApplication
 
 from .assets_gen import ensure_sample_assets
 from .core.config import AppSettings
+from .core.ffmpeg_utils import ensure_ffmpeg_in_path
 from .ui.main_window import ThreadsStudioWindow
 
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    ensure_ffmpeg_in_path()
     ensure_sample_assets()
     settings = AppSettings.load()
 

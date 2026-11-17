@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .core.config import project_root
+from .core.ffmpeg_utils import get_ffmpeg_cmd
 
 
 def ensure_sample_assets(root: Path | None = None) -> Path:
@@ -55,8 +56,9 @@ def _generate_3d_grid_tunnel_mp4(out_path: Path, width: int = 720, height: int =
     """Render the exact curved 3D white-node wireframe floor & ceiling tunnel from Video 1."""
     total_frames = fps * seconds
     fov = width * 0.78
+    ffmpeg_bin = get_ffmpeg_cmd()
     cmd = [
-        "ffmpeg", "-y",
+        ffmpeg_bin, "-y",
         "-f", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{width}x{height}", "-r", str(fps),
         "-i", "-",
@@ -124,8 +126,9 @@ def _generate_3d_grid_tunnel_mp4(out_path: Path, width: int = 720, height: int =
 
 def _generate_broll_wave_mp4(out_path: Path, width: int = 640, height: int = 360, fps: int = 24, seconds: int = 4) -> None:
     total_frames = fps * seconds
+    ffmpeg_bin = get_ffmpeg_cmd()
     cmd = [
-        "ffmpeg", "-y",
+        ffmpeg_bin, "-y",
         "-f", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{width}x{height}", "-r", str(fps),
         "-i", "-",
@@ -156,8 +159,9 @@ def _generate_broll_starfield_mp4(out_path: Path, width: int = 640, height: int 
     stars = rng.uniform(-1.0, 1.0, size=(140, 3))
     stars[:, 2] = rng.uniform(0.1, 1.0, size=140)
     total_frames = fps * seconds
+    ffmpeg_bin = get_ffmpeg_cmd()
     cmd = [
-        "ffmpeg", "-y",
+        ffmpeg_bin, "-y",
         "-f", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{width}x{height}", "-r", str(fps),
         "-i", "-",

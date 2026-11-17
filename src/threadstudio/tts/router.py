@@ -11,6 +11,7 @@ import subprocess
 import urllib.request
 import wave
 
+from ..core.ffmpeg_utils import get_ffmpeg_cmd
 from ..core.models import SegmentItem, VoiceAssignMode
 
 
@@ -66,12 +67,15 @@ class TTSRouter:
                 if "Neural" in v.voice_type:
                     # Handled natively by Edge-TTS provider below
                     continue
+                disp_name = v.display_name.strip()
+                if "felipe" in v.voice_type:
+                    disp_name += " (Lơ lớ / Foreign Accent)"
                 voices.append(
                     VoiceOption(
                         full_id=f"capcut:{v.voice_type}",
                         provider="capcut",
                         raw_voice=v.voice_type,
-                        display_name=f"{v.display_name} ({v.voice_type})",
+                        display_name=f"{disp_name} ({v.voice_type})",
                         badge="CapCut",
                     )
                 )
@@ -270,7 +274,7 @@ def _normalize_to_wav(src: Path, dst_wav: Path, *, speed: float = 1.0) -> None:
     af = ",".join(filters)
 
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_cmd(), "-y",
         "-i", str(src),
         "-af", af,
         "-ar", "44100",

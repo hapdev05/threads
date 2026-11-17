@@ -12,6 +12,9 @@ if str(SRC) not in sys.path:
 
 os.environ.setdefault("FLUENT_BLUE_QT_BINDING", "PyQt6")
 
+from threadstudio.core.ffmpeg_utils import ensure_ffmpeg_in_path
+ensure_ffmpeg_in_path()
+
 from threadstudio.app import main  # noqa: E402
 
 if __name__ == "__main__":

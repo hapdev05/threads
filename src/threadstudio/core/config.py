@@ -42,7 +42,7 @@ class AppSettings:
             "capcut:BV421_vivn_streaming",
             "capcut:BV075_streaming",
             "capcut:BV074_streaming",
-            "capcut:multi_male_felipe_uranus_bigtts",
+            "edge:vi-VN-NamMinhNeural",
         ]
     )
     layout: LayoutConfig = field(default_factory=LayoutConfig)
@@ -148,7 +148,7 @@ class AppSettings:
                     "capcut:BV421_vivn_streaming",
                     "capcut:BV075_streaming",
                     "capcut:BV074_streaming",
-                    "capcut:multi_male_felipe_uranus_bigtts",
+                    "edge:vi-VN-NamMinhNeural",
                 ],
             ),
             layout=LayoutConfig.from_dict(raw.get("layout", {})),
@@ -175,7 +175,7 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
                 "capcut:BV421_vivn_streaming",
                 "capcut:BV075_streaming",
                 "capcut:BV074_streaming",
-                "capcut:multi_male_felipe_uranus_bigtts",
+                "edge:vi-VN-NamMinhNeural",
             ],
             media=MediaConfig(
                 bg_video_dir=str(sample_root / "bg_grid"),
@@ -206,7 +206,7 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
             max_comments=10,
             voice_speed=1.15,
             voice_assign_mode=VoiceAssignMode.SINGLE.value,
-            selected_voices=["capcut:multi_male_felipe_uranus_bigtts"],
+            selected_voices=["edge:vi-VN-NamMinhNeural"],
             media=MediaConfig(
                 bg_video_dir=str(sample_root / "bg_grid"),
                 sub_video_dir=str(sample_root / "sub_videos"),
