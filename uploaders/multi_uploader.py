@@ -76,7 +76,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import BrowserContext, sync_playwright
 
 try:
     from uploaders.tiktok_uploader import TikTokUploadConfig, upload_tiktok_video
@@ -102,6 +102,9 @@ class UnifiedPostConfig:
 
     targets: list[str] = field(default_factory=lambda: ["youtube", "tiktok"])
     youtube_channel_id: Optional[str] = None
+
+    # Visibility: "PUBLIC" | "PRIVATE" | "UNLISTED"
+    visibility: str = "PUBLIC"
 
     # Optional per-platform overrides
     youtube_overrides: dict[str, Any] = field(default_factory=dict)
@@ -188,6 +191,14 @@ def map_to_youtube(cfg: UnifiedPostConfig) -> UploadConfig:
     yt_title = _append_hashtags(cfg.title, hashtags, max_len=YOUTUBE_TITLE_MAX_LEN)
     dt = _parse_publish_at(cfg.publish_at)
 
+    vis = (cfg.visibility or "PUBLIC").strip().upper()
+    if dt:
+        yt_visibility = "SCHEDULE"
+    elif vis in ("PRIVATE", "UNLISTED", "PUBLIC"):
+        yt_visibility = vis
+    else:
+        yt_visibility = "PUBLIC"
+
     kwargs: dict[str, Any] = {
         "channel_id": cfg.youtube_channel_id or "",
         "video_path": cfg.video_path,
@@ -197,7 +208,7 @@ def map_to_youtube(cfg: UnifiedPostConfig) -> UploadConfig:
         "playlists": [],
         "made_for_kids": False,
         "tags": plain_tags,
-        "visibility": "SCHEDULE" if dt else "PUBLIC",
+        "visibility": yt_visibility,
         "schedule_date": dt.strftime("%b %d, %Y") if dt else None,
         "schedule_time": dt.strftime("%H:%M") if dt else None,
         "schedule_timezone": _format_gmt_offset(dt) if dt else None,
@@ -218,6 +229,17 @@ def map_to_tiktok(cfg: UnifiedPostConfig) -> TikTokUploadConfig:
         rounded_min = (dt.minute // 5) * 5
         tt_time = f"{dt.hour:02d}:{rounded_min:02d}"
 
+    vis = (cfg.visibility or "PUBLIC").strip().upper()
+    tt_visibility_map = {
+        "PUBLIC": "EVERYONE",
+        "EVERYONE": "EVERYONE",
+        "PRIVATE": "ONLY_YOU",
+        "ONLY_YOU": "ONLY_YOU",
+        "UNLISTED": "FRIENDS",
+        "FRIENDS": "FRIENDS",
+    }
+    tt_visibility = tt_visibility_map.get(vis, "EVERYONE")
+
     kwargs: dict[str, Any] = {
         "video_path": cfg.video_path,
         "discard_existing_draft": True,
@@ -228,13 +250,37 @@ def map_to_tiktok(cfg: UnifiedPostConfig) -> TikTokUploadConfig:
         "schedule": bool(dt),
         "schedule_date": dt.strftime("%Y-%m-%d") if dt else None,
         "schedule_time": tt_time,
-        "visibility": "EVERYONE",
+        "visibility": tt_visibility,
         "music_copyright_check": True,
         "content_check_lite": True,
         "dry_run": cfg.dry_run,
     }
     kwargs.update(cfg.tiktok_overrides)
     return TikTokUploadConfig(**kwargs)
+
+
+def run_multi_upload_in_context(context: BrowserContext, cfg: UnifiedPostConfig) -> dict[str, Any]:
+    """Run upload across requested platforms inside an existing Playwright BrowserContext."""
+    validate_unified_config(cfg)
+    results: dict[str, Any] = {}
+    for target in cfg.targets:
+        page = context.new_page()
+        try:
+            if target == "youtube":
+                yt_cfg = map_to_youtube(cfg)
+                res = upload_youtube_video(page, yt_cfg)
+            else:
+                tt_cfg = map_to_tiktok(cfg)
+                res = upload_tiktok_video(page, tt_cfg)
+            results[target] = {"ok": True, "result": asdict(res)}
+        except Exception as exc:
+            results[target] = {"ok": False, "error": str(exc)}
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+    return results
 
 
 def run_multi_upload(
@@ -245,7 +291,6 @@ def run_multi_upload(
 ) -> dict[str, Any]:
     """Run upload across requested platforms with fault isolation per target."""
     validate_unified_config(cfg)
-    results: dict[str, Any] = {}
 
     with sync_playwright() as p:
         if cdp_url:
@@ -261,25 +306,10 @@ def run_multi_upload(
             close_context = True
 
         try:
-            for target in cfg.targets:
-                page = context.new_page()
-                try:
-                    if target == "youtube":
-                        yt_cfg = map_to_youtube(cfg)
-                        res = upload_youtube_video(page, yt_cfg)
-                    else:
-                        tt_cfg = map_to_tiktok(cfg)
-                        res = upload_tiktok_video(page, tt_cfg)
-                    results[target] = {"ok": True, "result": asdict(res)}
-                except Exception as exc:
-                    results[target] = {"ok": False, "error": str(exc)}
-                finally:
-                    page.close()
+            return run_multi_upload_in_context(context, cfg)
         finally:
             if close_context:
                 context.close()
-
-    return results
 
 
 def main() -> None:

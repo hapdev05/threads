@@ -354,17 +354,22 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     studio_url = f"https://studio.youtube.com/channel/{cfg.channel_id}"
     page.goto(studio_url, wait_until="domcontentloaded")
 
-    # 1. Open Upload dialog via Create -> Upload videos
-    create_btn = page.locator('button[aria-label="Create"]').first
-    create_btn.wait_for(state="visible")
-    create_btn.click()
-
-    upload_item = page.locator('tp-yt-paper-item[test-id="UPLOAD_VIDEOS"], [role="menuitem"]').first
-    upload_item.wait_for(state="visible")
+    # 1. Open Upload dialog via Create -> Upload videos (language-independent)
+    create_btn = page.locator('button[aria-label="Create"], button[aria-label="Tạo"]').first
+    create_btn.wait_for(state="visible", timeout=30000)
+    upload_item = page.locator('tp-yt-paper-dialog:visible tp-yt-paper-item').first
+    for _ in range(3):
+        create_btn.click()
+        try:
+            upload_item.wait_for(state="visible", timeout=3000)
+            break
+        except Exception:
+            page.wait_for_timeout(500)
+    upload_item.wait_for(state="visible", timeout=10000)
     upload_item.click()
 
-    dialog = page.locator("ytcp-uploads-dialog")
-    dialog.wait_for(state="visible")
+    dialog = page.locator("ytcp-uploads-dialog").first
+    dialog.locator("tp-yt-paper-dialog#dialog, .title-row, #select-files-button").first.wait_for(state="visible", timeout=30000)
 
     # 2. Upload file
     file_input = dialog.locator('input[type="file"][name="Filedata"]').first
@@ -411,11 +416,21 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     if not cfg.dry_run:
         dialog.locator("#done-button button").first.click()
 
-        # Handle direct close or optional post-save share/processing dialog
-        dialog.wait_for(state="hidden", timeout=60000)
-        share_close = page.locator("ytcp-video-share-dialog #close-button button").first
-        if share_close.is_visible():
-            share_close.click()
+        # Wait for either the upload dialog to close OR a post-publish share/processing popup to appear, then close it
+        dlg_inner = dialog.locator("tp-yt-paper-dialog#dialog").first
+        close_btn = page.locator(
+            "ytcp-video-share-dialog #close-button button, "
+            "ytcp-uploads-still-processing-dialog #close-button button"
+        ).first
+        for _ in range(120):
+            if close_btn.count() > 0 and close_btn.is_visible():
+                close_btn.click()
+                break
+            if dlg_inner.count() == 0 or not dlg_inner.is_visible():
+                break
+            page.wait_for_timeout(500)
+        else:
+            raise TimeoutError("Timed out waiting for YouTube upload confirmation or dialog close.")
 
     return UploadResult(
         video_link=video_link,

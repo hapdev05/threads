@@ -29,6 +29,7 @@ from .donut_client import (
     DonutProxy,
 )
 from .donut_provider import DonutProvider
+from .publisher import PublishChannelResult, PublishRequest, publish_to_channels
 from .scanners_builtin import register_builtin_scanners, scan_profile_with_uploaders
 
 __all__ = [
@@ -47,11 +48,14 @@ __all__ = [
     "DonutProvider",
     "DonutProxy",
     "PLATFORM_LABELS",
+    "PublishChannelResult",
+    "PublishRequest",
     "SocialChannel",
     "get_provider",
     "get_scanner",
     "list_providers",
     "list_registered_scanners",
+    "publish_to_channels",
     "register_builtin_scanners",
     "register_provider",
     "register_scanner",

@@ -157,11 +157,15 @@ def _dismiss_tutorials(page: Page) -> None:
 
 def _handle_modal(page: Page, accept: bool = True, timeout_ms: int = 1500) -> bool:
     """Accept or cancel an active TUXModal or Dialog__content modal if one appears."""
-    tux_modal = page.locator('div.TUXModal.common-modal[role="dialog"]').last
+    tux_modal = page.locator('div.TUXModal.common-modal[role="dialog"], div.TUXModal-overlay ~ div[role="dialog"], div[data-floating-ui-portal] div[role="dialog"]').last
     try:
         tux_modal.wait_for(state="visible", timeout=timeout_ms)
-        btn_cls = "Button__root--type-primary" if accept else "Button__root--type-neutral"
-        btn = tux_modal.locator(f"button.{btn_cls}, button.TUXButton--primary").first
+        btn_sel = (
+            "button.Button__root--type-primary, button.TUXButton--primary"
+            if accept
+            else "button.Button__root--type-neutral, button.TUXButton--secondary"
+        )
+        btn = tux_modal.locator(btn_sel).first
         if btn.count() > 0 and btn.is_visible():
             btn.click()
             tux_modal.wait_for(state="hidden", timeout=5000)
@@ -247,7 +251,12 @@ def _set_cover(page: Page, cover_path: Optional[str]) -> None:
     dialog = page.locator('div.Dialog__content[role="dialog"]').last
     dialog.wait_for(state="visible")
 
-    cover_input = dialog.locator('div.ImageUpload__uploadArea input[type="file"]').first
+    cover_input = dialog.locator('div.ImageUpload__uploadArea input[type="file"], input[type="file"]').first
+    if cover_input.count() == 0:
+        tabs = dialog.locator('[role="tab"], .Tabs__trigger')
+        if tabs.count() >= 2:
+            tabs.nth(1).click()
+            cover_input.wait_for(state="attached", timeout=5000)
     cover_input.set_input_files(str(Path(cover_path).expanduser().resolve()))
     page.wait_for_timeout(1000)
 
@@ -337,7 +346,7 @@ def _set_visibility(page: Page, visibility: str) -> str:
     trigger.scroll_into_view_if_needed()
     trigger.click()
 
-    option = page.locator(f'div.Select__item[role="option"][data-value="{code}"]').last
+    option = page.locator(f'div.Select__item[role="option"][data-value*="{code}"]').last
     option.wait_for(state="visible")
     option.click()
     return code
@@ -393,19 +402,30 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
     """Execute the full TikTok Studio upload flow."""
     page.goto(TIKTOK_UPLOAD_URL, wait_until="domcontentloaded")
 
-    # 1. Handle existing local draft banner if present
+    # 1. Handle existing local draft banner & any confirmation modal if present
     draft_banner = page.locator('[data-e2e="local_draft_container"]').first
     try:
         draft_banner.wait_for(state="visible", timeout=3000)
         btn_sel = ".Button__root--type-ghost" if cfg.discard_existing_draft else ".Button__root--type-stroke"
         draft_banner.locator(btn_sel).first.click()
+        _handle_modal(page, accept=True, timeout_ms=2000)
     except Exception:
         pass
+    _handle_modal(page, accept=True, timeout_ms=1000)
+    _dismiss_tutorials(page)
 
-    # 2. Upload video file
-    file_input = page.locator('[data-e2e="select_video_container"] input[type="file"]').first
-    file_input.wait_for(state="attached", timeout=30000)
-    file_input.set_input_files(str(Path(cfg.video_path).expanduser().resolve()))
+    # 2. Upload video file (prefer file_chooser via Select video button, fallback to input[type="file"])
+    resolved_video = str(Path(cfg.video_path).expanduser().resolve())
+    select_btn = page.locator('button[data-e2e="select_video_button"]').first
+    select_btn.wait_for(state="visible", timeout=30000)
+    try:
+        with page.expect_file_chooser(timeout=5000) as fc_info:
+            select_btn.click()
+        fc_info.value.set_files(resolved_video)
+    except Exception:
+        file_input = page.locator('[data-e2e="select_video_container"] input[type="file"], input[type="file"]').first
+        file_input.wait_for(state="attached", timeout=15000)
+        file_input.set_input_files(resolved_video)
 
     # 3. Wait for editor & handle auto-popups / tutorials
     page.locator('button[data-e2e="post_video_button"]').first.wait_for(state="visible", timeout=60000)
@@ -433,6 +453,15 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
         post_btn.click()
         # Handle any confirmation modal (e.g. "Continue to post?" while checks run)
         _handle_modal(page, accept=True, timeout_ms=3000)
+        # Wait for redirect away from upload page, post button disappearing, or success modal
+        for _ in range(120):
+            if "/upload" not in page.url:
+                break
+            if post_btn.count() == 0 or not post_btn.is_visible():
+                break
+            if _handle_modal(page, accept=True, timeout_ms=300):
+                break
+            page.wait_for_timeout(500)
         status = "POSTED"
     else:
         status = "DRY_RUN_READY"

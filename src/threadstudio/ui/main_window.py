@@ -24,6 +24,7 @@ from fluent_blue import (
     IconButton,
     Input,
     LogViewer,
+    MessageDialog,
     MultiSelect,
     NumberInput,
     Panel,
@@ -72,8 +73,10 @@ from ..core.models import (
 from ..core.pipeline import BatchPipelineManager
 from ..render.ffmpeg_compositor import nvenc_available
 from ..scrapers.threads_scraper import open_threads_login_session, sample_video1_script
+from ..services import ChannelStore, PublishChannelResult, publish_to_channels
 from ..tts.router import TTSRouter, VoiceOption
 from .accounts_page import AccountsPage
+from .publish_dialog import PublishDialog
 from .widgets.stage_canvas import InteractiveStageCanvas
 
 Signal = getattr(QtCore, "pyqtSignal", None) or getattr(QtCore, "Signal")
@@ -85,6 +88,7 @@ class _AsyncUiBridge(QObject := QtCore.QObject):
     voice_preview_ready = Signal(str)
     voice_preview_failed = Signal(str)
     login_finished = Signal(str)
+    publish_finished = Signal(list)
 
 
 class ThreadsStudioWindow(FluentWindow):
@@ -100,6 +104,8 @@ class ThreadsStudioWindow(FluentWindow):
         self._voices: list[VoiceOption] = TTSRouter.available_voices()
         self._voice_label_by_id: dict[str, str] = {v.full_id: f"[{v.badge}] {v.display_name}" for v in self._voices}
         self._current_inspect_job_id: str | None = None
+        self._current_preview_job_id: str | None = None
+        self._current_preview_mp4: str = ""
         self._syncing_layout_controls = False
         self._syncing_segment_editor = False
 
@@ -765,9 +771,24 @@ class ThreadsStudioWindow(FluentWindow):
         self._canvas = InteractiveStageCanvas(self.settings.layout)
         self._stage_tabs.add_tab(self._canvas, "Bố Cục Kéo-Thả", icon="layout")
 
-        # Tab 2: Built-in VideoPlayer for watching rendered MP4s
+        # Tab 2: Built-in VideoPlayer for watching rendered MP4s + Publish CTA
+        preview_tab = QWidget()
+        preview_col = QVBoxLayout(preview_tab)
+        preview_col.setContentsMargins(0, 0, 0, 0)
+        preview_col.setSpacing(ThemeManager.spacing(2))
+
         self._video_player = VideoPlayer()
-        self._stage_tabs.add_tab(self._video_player, "Xem Thành Phẩm", icon="play")
+        preview_col.addWidget(self._video_player, 1)
+
+        publish_bar = Stack(direction="horizontal", spacing=2, align="center")
+        self._lbl_preview_video = Text("Chưa có video nào được phát", color="text-secondary")
+        self._btn_publish_video = Button("Đăng Bài Lên Kênh", variant="primary", size="small", icon="upload")
+        self._btn_publish_video.setEnabled(False)
+        publish_bar.add(self._lbl_preview_video, 1)
+        publish_bar.add(self._btn_publish_video)
+        preview_col.addWidget(publish_bar)
+
+        self._stage_tabs.add_tab(preview_tab, "Xem Thành Phẩm", icon="play")
         stage_panel.add(self._stage_tabs, 1)
 
         # Compact coordinate & style tabs below canvas (matching & upgrading Video 2)
@@ -893,6 +914,8 @@ class ThreadsStudioWindow(FluentWindow):
         self._bridge.voice_preview_ready.connect(self._on_voice_preview_ready)
         self._bridge.voice_preview_failed.connect(self._on_voice_preview_failed)
         self._bridge.login_finished.connect(lambda msg: Toast.show(msg, parent=self, variant="success"))
+        self._bridge.publish_finished.connect(self._on_publish_finished)
+        self._btn_publish_video.clicked.connect(self._open_publish_dialog)
 
         # Layout & Canvas live sync
         self._canvas.layout_edited.connect(self._sync_layout_spinners_from_cfg)
@@ -1081,11 +1104,21 @@ class ThreadsStudioWindow(FluentWindow):
                 self._sidebar.set_current("inspector")
         Toast.show(f"Job #{job_id} đã chuẩn hóa xong — sẵn sàng duyệt kịch bản!", parent=self, variant="info")
 
+    def _load_preview_video(self, mp4_path: str, *, job_id: str | None = None, autoplay: bool = False) -> None:
+        if not mp4_path or not Path(mp4_path).exists():
+            return
+        self._current_preview_mp4 = mp4_path
+        self._current_preview_job_id = job_id
+        self._lbl_preview_video.setText(Path(mp4_path).name)
+        self._btn_publish_video.setEnabled(True)
+        self._video_player.set_source(mp4_path)
+        self._stage_tabs.setCurrentIndex(1)
+        if autoplay:
+            self._video_player.play()
+
     def _on_pipeline_job_finished(self, job_id: str, mp4_path: str) -> None:
         Toast.show(f"Xuất xong MP4 cho Job #{job_id}!", parent=self, variant="success")
-        if Path(mp4_path).exists():
-            self._video_player.set_source(mp4_path)
-            self._stage_tabs.setCurrentIndex(1)
+        self._load_preview_video(mp4_path, job_id=job_id, autoplay=False)
 
     def _update_badges_and_progress(self) -> None:
         active = self.pipeline.active_count()
@@ -1129,9 +1162,7 @@ class ThreadsStudioWindow(FluentWindow):
         if not job:
             return
         if job.stage == JobStage.COMPLETED.value and job.output_mp4 and Path(job.output_mp4).exists():
-            self._video_player.set_source(job.output_mp4)
-            self._stage_tabs.setCurrentIndex(1)
-            self._video_player.play()
+            self._load_preview_video(job.output_mp4, job_id=jid, autoplay=True)
         elif job.segments:
             self._open_job_in_inspector(jid)
 
@@ -1154,11 +1185,75 @@ class ThreadsStudioWindow(FluentWindow):
         jid = self._selected_queue_job_id()
         job = self.pipeline.jobs.get(jid or "")
         if job and job.output_mp4 and Path(job.output_mp4).exists():
-            self._video_player.set_source(job.output_mp4)
-            self._stage_tabs.setCurrentIndex(1)
-            self._video_player.play()
+            self._load_preview_video(job.output_mp4, job_id=jid, autoplay=True)
         else:
             Toast.show("Job này chưa xuất file MP4.", parent=self, variant="warning")
+
+    def _open_publish_dialog(self) -> None:
+        mp4 = self._current_preview_mp4
+        if not mp4 or not Path(mp4).exists():
+            Toast.show("Chưa có video MP4 hợp lệ để đăng.", parent=self, variant="warning")
+            return
+
+        store = ChannelStore()
+        channels = store.list_channels()
+        prov = self._accounts_page.active_provider()
+        try:
+            profiles_by_id = {p.id: p for p in prov.list_profiles()}
+        except Exception:
+            profiles_by_id = {}
+
+        default_title = Path(mp4).stem.replace("_", " ")
+        default_desc = ""
+        if self._current_preview_job_id and self._current_preview_job_id in self.pipeline.jobs:
+            job = self.pipeline.jobs[self._current_preview_job_id]
+            if job.segments:
+                root_text = (job.segments[0].spoken_text or job.segments[0].raw_text or "").strip()
+                if root_text:
+                    default_title = root_text[:95]
+                    default_desc = root_text
+
+        dlg = PublishDialog(
+            channels=channels,
+            profiles_by_id=profiles_by_id,
+            video_path=mp4,
+            default_title=default_title,
+            default_description=default_desc,
+            parent=self,
+        )
+        if not dlg.exec() or not dlg.publish_request or not dlg.selected_channels:
+            return
+
+        chosen_channels = dlg.selected_channels
+        req = dlg.publish_request
+        self._btn_publish_video.setEnabled(False)
+        self._btn_publish_video.setText("Đang đăng...")
+        Toast.show(
+            f"Đang đăng video lên {len(chosen_channels)} kênh ({req.visibility})...",
+            parent=self,
+            variant="info",
+        )
+
+        def _worker() -> None:
+            results = publish_to_channels(chosen_channels, req, max_workers=2)
+            self._bridge.publish_finished.emit(results)
+
+        self._ui_pool.submit(_worker)
+
+    def _on_publish_finished(self, results: list[PublishChannelResult]) -> None:
+        self._btn_publish_video.setEnabled(bool(self._current_preview_mp4))
+        self._btn_publish_video.setText("Đăng Bài Lên Kênh")
+
+        ok_cnt = sum(1 for r in results if r.ok)
+        lines: list[str] = []
+        for r in results:
+            prefix = "✓" if r.ok else "✗"
+            link_part = f" — {r.video_link}" if r.video_link else ""
+            lines.append(f"{prefix} [{r.channel.platform_label}] {r.channel.display_name}: {r.detail}{link_part}")
+
+        summary = f"Hoàn tất {ok_cnt}/{len(results)} kênh.\n\n" + "\n".join(lines)
+        variant = "success" if ok_cnt == len(results) else ("warning" if ok_cnt > 0 else "error")
+        MessageDialog(self, title="Kết Quả Đăng Video", message=summary, variant=variant).exec()
 
     def _on_approve_all_clicked(self) -> None:
         count = self.pipeline.approve_all_waiting()

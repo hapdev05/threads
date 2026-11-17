@@ -65,7 +65,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from playwright.sync_api import BrowserContext, Page, sync_playwright
+from playwright.sync_api import Page, sync_playwright
 
 VALID_PLATFORMS = ("youtube", "tiktok")
 
@@ -186,10 +186,9 @@ def _extract_current_youtube_studio_channel(page: Page, subscribers: str) -> You
 def scan_youtube_channels(page: Page) -> list[YouTubeChannelInfo]:
     """Scan all YouTube channels accessible in the current browser session."""
     page.goto("https://www.youtube.com/", wait_until="domcontentloaded")
-    avatar_btn = page.locator("button#avatar-btn").first
-    try:
-        avatar_btn.wait_for(state="visible", timeout=20000)
-    except Exception:
+    if page.locator("button#avatar-btn").count() == 0:
+        page.wait_for_timeout(2000)
+    if page.locator("button#avatar-btn").count() == 0:
         return []
 
     _open_youtube_switch_account(page)
@@ -225,36 +224,21 @@ def scan_tiktok_channel(page: Page) -> Optional[TikTokChannelInfo]:
     """Scan the logged-in TikTok profile via left sidebar Profile -> Edit profile modal."""
     page.goto("https://www.tiktok.com/", wait_until="domcontentloaded")
     nav_profile = page.locator('a[data-e2e="nav-profile"]').first
-    login_btn = page.locator('[data-e2e="top-login-button"], button#header-login-button').first
-
-    # Wait for either logged-in nav-profile (attached/visible) or login button
     try:
-        page.locator('a[data-e2e="nav-profile"], [data-e2e="top-login-button"], button#header-login-button').first.wait_for(
-            state="attached", timeout=25000
-        )
+        nav_profile.wait_for(state="visible", timeout=15000)
     except Exception:
         return None
 
-    if nav_profile.count() == 0:
-        if login_btn.count() > 0:
-            return None
-        try:
-            nav_profile.wait_for(state="attached", timeout=10000)
-        except Exception:
-            return None
-
-    href = nav_profile.get_attribute("href")
-    if href and "/@" in href:
-        page.goto(f"https://www.tiktok.com{href}", wait_until="domcontentloaded")
+    nav_btn = nav_profile.locator("button").first
+    if nav_btn.count() > 0:
+        nav_btn.click()
     else:
-        nav_btn = nav_profile.locator("button").first
-        if nav_btn.count() > 0 and nav_btn.is_visible():
-            nav_btn.click()
-        else:
-            nav_profile.click(force=True)
+        href = nav_profile.get_attribute("href")
+        if href:
+            page.goto(f"https://www.tiktok.com{href}", wait_until="domcontentloaded")
 
     edit_btn = page.locator('[data-e2e="edit-profile-entrance"]').first
-    edit_btn.wait_for(state="visible", timeout=25000)
+    edit_btn.wait_for(state="visible", timeout=20000)
 
     profile_url = page.url
     following_count = _safe_text(page, '[data-e2e="following-count"]')
@@ -285,85 +269,61 @@ def scan_tiktok_channel(page: Page) -> Optional[TikTokChannelInfo]:
     return info
 
 
-def scan_channels_in_context(
-    context: BrowserContext,
-    platforms: tuple[str, ...] = VALID_PLATFORMS,
-) -> dict[str, Any]:
-    """Scan all requested social media platforms inside an existing BrowserContext."""
-    results: dict[str, Any] = {}
-    for platform in platforms:
-        page = context.new_page()
-        try:
-            if platform == "youtube":
-                yt_channels = scan_youtube_channels(page)
-                results["youtube"] = {
-                    "ok": True,
-                    "count": len(yt_channels),
-                    "channels": [asdict(ch) for ch in yt_channels],
-                }
-                if not yt_channels:
-                    results["youtube"]["hint"] = (
-                        f"No logged-in YouTube avatar found at {page.url}. "
-                        "Check --user-data-dir / --profile-directory or log in first."
-                    )
-            elif platform == "tiktok":
-                tt_channel = scan_tiktok_channel(page)
-                results["tiktok"] = {
-                    "ok": True,
-                    "logged_in": tt_channel is not None,
-                    "channel": asdict(tt_channel) if tt_channel else None,
-                }
-                if tt_channel is None:
-                    results["tiktok"]["hint"] = (
-                        f"No logged-in TikTok nav-profile found at {page.url}. "
-                        "Check --user-data-dir / --profile-directory or log in first."
-                    )
-        except Exception as exc:
-            results[platform] = {"ok": False, "error": str(exc)}
-        finally:
-            try:
-                page.close()
-            except Exception:
-                pass
-    return results
-
-
 def scan_all_channels(
     platforms: tuple[str, ...] = VALID_PLATFORMS,
     user_data_dir: str = "./chrome_profile",
-    profile_directory: Optional[str] = None,
     cdp_url: Optional[str] = None,
     headless: bool = False,
 ) -> dict[str, Any]:
     """Scan all requested social media platforms in a shared Chrome profile."""
+    results: dict[str, Any] = {}
+
     with sync_playwright() as p:
         if cdp_url:
             browser = p.chromium.connect_over_cdp(cdp_url, no_defaults=True)
             context = browser.contexts[0]
             close_context = False
         else:
-            launch_args = [f"--profile-directory={profile_directory}"] if profile_directory else []
             context = p.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 headless=headless,
                 channel="chrome",
-                viewport={"width": 1440, "height": 900},
-                args=launch_args,
             )
             close_context = True
 
         try:
-            return scan_channels_in_context(context, platforms=platforms)
+            for platform in platforms:
+                page = context.new_page()
+                try:
+                    if platform == "youtube":
+                        yt_channels = scan_youtube_channels(page)
+                        results["youtube"] = {
+                            "ok": True,
+                            "count": len(yt_channels),
+                            "channels": [asdict(ch) for ch in yt_channels],
+                        }
+                    elif platform == "tiktok":
+                        tt_channel = scan_tiktok_channel(page)
+                        results["tiktok"] = {
+                            "ok": True,
+                            "logged_in": tt_channel is not None,
+                            "channel": asdict(tt_channel) if tt_channel else None,
+                        }
+                except Exception as exc:
+                    results[platform] = {"ok": False, "error": str(exc)}
+                finally:
+                    page.close()
         finally:
             if close_context:
                 context.close()
+
+    return results
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scan YouTube & TikTok channels in a Chrome profile.")
     parser.add_argument("--platforms", nargs="+", choices=VALID_PLATFORMS, default=list(VALID_PLATFORMS), help="Platforms to scan.")
     parser.add_argument("--user-data-dir", default="./chrome_profile", help="Playwright persistent profile directory.")
-    parser.add_argument("--profile-directory", default=None, help="Chrome sub-profile folder name (e.g. 'Default', 'Profile 1').")
     parser.add_argument("--cdp-url", default=None, help="Optional Chrome DevTools CDP URL (e.g. http://localhost:9222).")
     parser.add_argument("--headless", action="store_true", help="Run browser in headless mode.")
     parser.add_argument("--output", default=None, help="Optional JSON file path to save scan results.")
@@ -372,7 +332,6 @@ def main() -> None:
     results = scan_all_channels(
         platforms=tuple(args.platforms),
         user_data_dir=args.user_data_dir,
-        profile_directory=args.profile_directory,
         cdp_url=args.cdp_url,
         headless=args.headless,
     )
