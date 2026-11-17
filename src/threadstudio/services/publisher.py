@@ -11,7 +11,7 @@ from typing import Callable
 from playwright.sync_api import BrowserContext
 
 from ..core.config import project_root
-from .browser_provider import get_provider
+from .browser_provider import get_provider, resolve_browser_headless
 from .channel_store import SocialChannel
 
 logger = logging.getLogger("threadstudio")
@@ -166,8 +166,13 @@ def publish_to_channels(
             return out
 
         try:
-            _emit(f"[Đăng Bài] Đang kết nối profile {profile_id[:10]} ({provider_id})...")
-            group_results.extend(prov.run_in_session(profile_id, _session_task, auto_start=True, headless=False))
+            is_headless = resolve_browser_headless(default=False)
+            _emit(
+                f"[Đăng Bài] Đang kết nối profile {profile_id[:10]} ({provider_id}, headless={is_headless})..."
+            )
+            group_results.extend(
+                prov.run_in_session(profile_id, _session_task, auto_start=True, headless=is_headless)
+            )
         except Exception as exc:
             for ch in group_channels:
                 group_results.append(PublishChannelResult(channel=ch, ok=False, detail=str(exc)))

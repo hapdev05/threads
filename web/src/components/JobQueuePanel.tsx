@@ -7,15 +7,22 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Edit3,
   ExternalLink,
+  Film,
   Loader2,
   RotateCcw,
+  Send,
+  Square,
 } from "lucide-react";
-import type { PublishJob } from "../types/api";
+import type { GenerationJob, PublishJob } from "../types/api";
 
 interface JobQueuePanelProps {
   jobs: PublishJob[];
+  genJobs: GenerationJob[];
   onRetryJob: (jobId: string) => void;
+  onOpenReview: (job: GenerationJob) => void;
+  onCancelGenJob: (jobId: string) => void;
 }
 
 const JOB_STATUS_LABELS: Record<PublishJob["status"], string> = {
@@ -26,15 +33,28 @@ const JOB_STATUS_LABELS: Record<PublishJob["status"], string> = {
   failed: "Thất bại",
 };
 
-export function JobQueuePanel({ jobs, onRetryJob }: JobQueuePanelProps) {
+export function JobQueuePanel({
+  jobs,
+  genJobs,
+  onRetryJob,
+  onOpenReview,
+  onCancelGenJob,
+}: JobQueuePanelProps) {
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [copiedLink, setCopiedLink] = useState<string>("");
 
-  const runningCount = jobs.filter((j) => j.status === "running").length;
-  const queuedCount = jobs.filter((j) => j.status === "queued").length;
-  const doneCount = jobs.filter((j) =>
-    j.status === "completed" || j.status === "partial" || j.status === "failed"
-  ).length;
+  const activeGenStages = new Set(["scraping", "normalizing", "synthesizing", "rendering"]);
+  const runningCount =
+    jobs.filter((j) => j.status === "running").length +
+    genJobs.filter((g) => activeGenStages.has(g.stage)).length;
+  const queuedCount =
+    jobs.filter((j) => j.status === "queued").length +
+    genJobs.filter((g) => g.stage === "queued" || g.stage === "awaiting_review").length;
+  const doneCount =
+    jobs.filter((j) => j.status === "completed" || j.status === "partial" || j.status === "failed").length +
+    genJobs.filter((g) => g.stage === "completed" || g.stage === "failed" || g.stage === "cancelled").length;
+
+  const totalCount = jobs.length + genJobs.length;
 
   const toggleLogs = (jobId: string) => {
     setExpandedLogs((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
@@ -51,16 +71,25 @@ export function JobQueuePanel({ jobs, onRetryJob }: JobQueuePanelProps) {
   };
 
   const renderStatusIcon = (status: string) => {
-    if (status === "running") return <Loader2 size={13} className="spin" />;
-    if (status === "queued") return <Clock size={13} />;
+    if (status === "running" || activeGenStages.has(status)) {
+      return <Loader2 size={13} className="spin" />;
+    }
+    if (status === "queued" || status === "awaiting_review") return <Clock size={13} />;
     if (status === "completed" || status === "success") return <CheckCircle2 size={13} />;
     return <AlertCircle size={13} />;
+  };
+
+  const genBadgeClass = (stage: GenerationJob["stage"]) => {
+    if (stage === "completed") return "status-completed";
+    if (stage === "failed" || stage === "cancelled") return "status-failed";
+    if (stage === "queued" || stage === "awaiting_review") return "status-queued";
+    return "status-running";
   };
 
   return (
     <aside className="card queue-sticky">
       <div className="card-header" style={{ flexWrap: "wrap" }}>
-        <div className="card-title">Hàng Đợi & Trạng Thái Đăng ({jobs.length})</div>
+        <div className="card-title">Hàng Đợi & Trạng Thái ({totalCount})</div>
         <div className="queue-stats">
           <span className="stat-pill running">{runningCount} đang chạy</span>
           <span className="stat-pill queued">{queuedCount} đang chờ</span>
@@ -68,12 +97,83 @@ export function JobQueuePanel({ jobs, onRetryJob }: JobQueuePanelProps) {
         </div>
       </div>
 
-      {jobs.length === 0 ? (
+      {totalCount === 0 ? (
         <div className="muted" style={{ padding: "24px 8px", textAlign: "center" }}>
-          Chưa có job đăng bài nào. Chọn video & kênh ở bên trái rồi bấm <strong>Đăng Video</strong>.
+          Chưa có job nào. Tạo video Threads hoặc đăng bài ở cột bên trái để theo dõi tại đây.
         </div>
       ) : (
         <div className="job-list">
+          {/* Video Generation Jobs */}
+          {genJobs.map((g) => {
+            const isActive = g.stage === "queued" || activeGenStages.has(g.stage);
+            const isReview = g.stage === "awaiting_review";
+            return (
+              <div key={`gen-${g.job_id}`} className={`job-card ${isActive || isReview ? "active" : ""}`}>
+                <div className="job-top">
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontWeight: 700,
+                        fontSize: 13.5,
+                      }}
+                    >
+                      <Film size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {g.title_slug || g.job_id}
+                      </span>
+                    </div>
+                    <div className="dim" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {g.source_url || g.created_at}
+                    </div>
+                  </div>
+                  <span className={`status-badge ${genBadgeClass(g.stage)}`}>
+                    {renderStatusIcon(g.stage)}
+                    {g.stage_label}
+                  </span>
+                </div>
+
+                <div>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }} className="dim">
+                    <span>{g.status_detail}</span>
+                    <span>{Math.round(g.progress_pct)}%</span>
+                  </div>
+                  <div className="progress-bar-wrap" style={{ marginTop: 0, height: 6 }}>
+                    <div className="progress-bar-fill" style={{ width: `${g.progress_pct}%` }} />
+                  </div>
+                </div>
+
+                {(isReview || isActive) && (
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    {isReview && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => onOpenReview(g)}
+                      >
+                        <Edit3 size={12} />
+                        Duyệt & Sửa Từ Viết Tắt
+                      </button>
+                    )}
+                    {isActive && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onCancelGenJob(g.job_id)}
+                      >
+                        <Square size={11} />
+                        Dừng
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Publish Jobs */}
           {jobs.map((job) => {
             const isRunningOrQueued = job.status === "running" || job.status === "queued";
             const hasErrors = job.channels.some((c) => c.status === "error");
@@ -85,14 +185,17 @@ export function JobQueuePanel({ jobs, onRetryJob }: JobQueuePanelProps) {
                   <div style={{ minWidth: 0 }}>
                     <div
                       style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
                         fontWeight: 700,
-                        fontSize: 14,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
+                        fontSize: 13.5,
                       }}
                     >
-                      {job.title}
+                      <Send size={13} style={{ color: "var(--success)", flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {job.title}
+                      </span>
                     </div>
                     <div className="dim">
                       {job.video_name} · {job.visibility}

@@ -100,3 +100,33 @@ social_media_poster/
    - Chạy `npm run build` (`tsc -b && vite build`) đảm bảo 0 lỗi TypeScript và xuất ra `web/dist/`.
 3. **End-to-End Smoke Test trên Server thật (`8081`):**
    - Khởi động `run_web_publisher.py` trên port `8081`, kiểm tra `GET /` trả về HTML của React app, `GET /api/channels` trả dữ liệu từ `ChannelStore`, upload video mẫu và trigger `dry_run` job (hoặc mock/verify qua API).
+
+---
+
+## 6. Mở rộng Page 1: Tạo Video Threads & Video Grid Sidecar
+
+### 6.1. Luồng nghiệp vụ End-to-End
+1. Topbar có 2 tab điều hướng: **`Tạo Video Threads`** (Page 1) và **`Đăng Video Đa Kênh`** (Page 2).
+2. Ở **Page 1**, người dùng dán danh sách link Threads (mỗi dòng 1 link), chọn cấu hình (*Chế độ lấy bình luận*, *Số bình luận*, *Tốc độ đọc*, *Che tên tài khoản*, *Duyệt & sửa từ viết tắt trước khi xuất*), và kéo-thả bố cục trên **Sân khấu `9:16`**.
+3. Khi bấm **Tạo Video Đa Luồng**, các job được đẩy vào hàng đợi ở **cột bên phải** (cập nhật real-time qua SSE). Nếu bật *Duyệt trước khi xuất*, job dừng ở trạng thái `awaiting_review` để người dùng mở modal chỉnh sửa lời đọc rồi bấm tiếp tục render.
+4. Khi mỗi video hoàn tất, backend tự động ghi **1 file JSON sidecar** (`<tên_video>.json`) nằm cạnh file `.mp4` trong `output/`, lưu metadata (`title`, `description`, `keywords`, `source_url`, `publish_status: "pending"`).
+5. **Grid Video Đã Tạo** trên màn hình chỉ hiển thị **Video Preview `9:16`**, tên video, badge trạng thái **`Đang chờ`** / **`Đã đăng`** (đọc từ JSON sidecar, **không hiển thị raw JSON**), và nút **`Đăng bài`** 1-click để chuyển thẳng sang Page 2.
+
+### 6.2. Kiến trúc Headless 100% không phụ thuộc PyQt6 / fluent_blue
+- `src/threadstudio/web/card_renderer_pil.py`: Clone bộ vẽ thẻ Threads bằng **pure Pillow (`PIL`)** kết hợp supersampling `2x` + downscale Lanczos (vẽ khung bo góc, avatar tròn/gradient, `@ threads`, chữ tiếng Việt có dấu tự động xuống dòng, ảnh đính kèm và hàng icon tim/bình luận/repost/share) mà không cần `QImage` / `QPainter` / `QGuiApplication`.
+- `src/threadstudio/web/headless_pipeline.py`: `HeadlessPipelineManager` điều phối 4 tầng đa luồng bằng pure Python callbacks, tách rời hoàn toàn khỏi `QObject` / `fluent_blue`.
+
+### 6.3. API bổ sung cho Tạo Video & Grid
+| Method & Path | Mô tả |
+|---|---|
+| `POST /api/generate` | Nhận `urls[]` + cấu hình + `layout`, tạo các `VideoJob` và trả `202 { jobs }` |
+| `GET /api/generate/jobs` | Lấy danh sách các job tạo video |
+| `POST /api/generate/jobs/{job_id}/approve` | Cập nhật `segments` đã duyệt và tiếp tục render MP4 |
+| `POST /api/generate/jobs/{job_id}/cancel` | Dừng job tạo video đang chạy |
+| `GET /api/generated-videos` | Quét các cặp `.mp4` + `.json` sidecar trong `output/`, trả danh sách cho Video Grid |
+
+### 6.4. Biến môi trường chạy trình duyệt ẩn (`BROWSER_HEADLESS`)
+- Hệ thống hỗ trợ biến môi trường `BROWSER_HEADLESS` (hoặc đặt trong file `.env` ở thư mục gốc theo mẫu `.env.example`):
+  - `BROWSER_HEADLESS=true` (hoặc `1`, `yes`, `on`): Bắt buộc chạy ẩn mọi phiên trình duyệt Camoufox / Donut khi đăng bài và cào Threads.
+  - `BROWSER_HEADLESS=false` (hoặc `0`, `no`, `off`): Hiển thị cửa sổ trình duyệt để quan sát/gỡ lỗi trực tiếp.
+  - Không đặt: Đăng bài mặc định `headless=False`, cào Threads mặc định `headless=True`.

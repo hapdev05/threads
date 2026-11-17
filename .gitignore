@@ -8,3 +8,7 @@ output/
 user_data/
 .video-review/
 snaptik.vn_*.mp4
+
+
+node_modules
+.env

@@ -120,11 +120,13 @@ def scrape_threads_url(
             except Exception:
                 pass
 
+    from ..services.browser_provider import resolve_browser_headless
+
     captured_payloads, dom_fallback = prov.run_in_session(
         prof.id,
         _scrape_task,
         auto_start=True,
-        headless=True,
+        headless=resolve_browser_headless(default=True),
     )
 
     posts = _collect_post_objects(captured_payloads)

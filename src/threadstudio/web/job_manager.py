@@ -108,6 +108,12 @@ class PublishJob:
             "error": self.error,
         }
 
+    def to_storage_dict(self) -> dict[str, Any]:
+        d = self.to_dict()
+        d["video_path"] = self.video_path
+        d["thumbnail_path"] = self.thumbnail_path
+        return d
+
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PublishJob:
         return cls(
@@ -146,9 +152,11 @@ class JobManager:
         store_path: Path | None = None,
         max_concurrent_jobs: int = 2,
         publish_fn: PublishRunner = publish_to_channels,
+        on_job_finished: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.store_path = store_path or (project_root() / "user_data" / "web_jobs.json")
         self._publish_fn = publish_fn
+        self._on_job_finished = on_job_finished
         self._lock = threading.Lock()
         self._jobs: dict[str, PublishJob] = {}
         self._order: list[str] = []  # newest first
@@ -173,6 +181,9 @@ class JobManager:
     def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         with self._lock:
             self._subscribers.discard(q)
+
+    def emit_event(self, event: str, payload: dict[str, Any]) -> None:
+        self._emit(event, payload)
 
     def _emit(self, event: str, payload: dict[str, Any]) -> None:
         loop = self._loop
@@ -222,7 +233,7 @@ class JobManager:
 
     def _save_locked(self) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
-        jobs_list = [self._jobs[jid].to_dict() for jid in self._order[:100] if jid in self._jobs]
+        jobs_list = [self._jobs[jid].to_storage_dict() for jid in self._order[:100] if jid in self._jobs]
         payload = {"version": 1, "jobs": jobs_list}
         self.store_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -283,7 +294,12 @@ class JobManager:
         self._executor.submit(self._run_job, job_id, list(channels))
         return snapshot
 
-    def retry_failed_channels(self, job_id: str, resolve_channels: Callable[[list[str]], list[SocialChannel]]) -> dict[str, Any]:
+    def retry_failed_channels(
+        self,
+        job_id: str,
+        resolve_channels: Callable[[list[str]], list[SocialChannel]],
+        resolve_paths: Callable[[PublishJob], tuple[str, str | None]] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             orig = self._jobs.get(job_id)
             if orig is None:
@@ -299,6 +315,11 @@ class JobManager:
         if not resolved:
             raise ValueError("Không tìm thấy thông tin các kênh bị lỗi trong ChannelStore.")
 
+        video_path = orig.video_path
+        thumb_path = orig.thumbnail_path
+        if resolve_paths is not None and (not video_path or (orig.thumbnail_id and not thumb_path)):
+            video_path, thumb_path = resolve_paths(orig)
+
         return self.submit_job(
             channels=resolved,
             title=orig.title,
@@ -310,10 +331,10 @@ class JobManager:
             source_type=orig.source_type,
             source_id=orig.source_id,
             video_name=orig.video_name,
-            video_path=orig.video_path,
+            video_path=video_path,
             preview_url=orig.preview_url,
             thumbnail_id=orig.thumbnail_id,
-            thumbnail_path=orig.thumbnail_path,
+            thumbnail_path=thumb_path,
         )
 
     def _append_log(self, job_id: str, message: str) -> None:
@@ -395,6 +416,8 @@ class JobManager:
                 final_snapshot = job.to_dict()
 
             self._emit("job_updated", final_snapshot)
+            if self._on_job_finished:
+                self._on_job_finished(final_snapshot)
         except Exception as exc:
             with self._lock:
                 job = self._jobs[job_id]

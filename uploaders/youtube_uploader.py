@@ -349,6 +349,30 @@ def _configure_visibility(page: Page, dialog: Locator, cfg: UploadConfig) -> Non
         tz_item.click()
 
 
+def _dismiss_studio_modals(page: Page) -> None:
+    """Dismiss first-time 'Welcome to YouTube Studio' or promo overlays before clicking Create."""
+    for _ in range(3):
+        btn = page.locator(
+            "ytcp-warm-welcome-dialog #dismiss-button button, "
+            "ytcp-warm-welcome-dialog ytcp-button button, "
+            "tp-yt-paper-dialog:visible #dismiss-button button, "
+            "tp-yt-paper-dialog:visible #close-button button"
+        ).first
+        if btn.count() > 0 and btn.is_visible():
+            try:
+                btn.click(timeout=3000)
+                page.wait_for_timeout(300)
+                continue
+            except Exception:
+                pass
+        backdrop = page.locator("tp-yt-iron-overlay-backdrop.opened").first
+        if backdrop.count() > 0 and backdrop.is_visible():
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+        else:
+            break
+
+
 def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     """Execute the full YouTube Studio upload flow for a single video."""
     studio_url = f"https://studio.youtube.com/channel/{cfg.channel_id}"
@@ -357,8 +381,11 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     # 1. Open Upload dialog via Create -> Upload videos (language-independent)
     create_btn = page.locator('button[aria-label="Create"], button[aria-label="Tạo"]').first
     create_btn.wait_for(state="visible", timeout=30000)
+    page.wait_for_timeout(800)
+    _dismiss_studio_modals(page)
     upload_item = page.locator('tp-yt-paper-dialog:visible tp-yt-paper-item').first
     for _ in range(3):
+        _dismiss_studio_modals(page)
         create_btn.click()
         try:
             upload_item.wait_for(state="visible", timeout=3000)

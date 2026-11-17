@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 import threading
+from typing import Callable
 
 from fluent_blue.compatibility.qt import QObject, QtCore
 
@@ -29,9 +30,20 @@ class BatchPipelineManager(QObject):
     job_finished = Signal(str, str)     # job_id, mp4_path
     counts_changed = Signal()
 
-    def __init__(self, settings: AppSettings, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        parent: QObject | None = None,
+        *,
+        on_job_changed: Callable[[VideoJob], None] | None = None,
+        on_review_ready: Callable[[VideoJob], None] | None = None,
+        on_job_finished: Callable[[VideoJob, str], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.settings = settings
+        self._on_job_changed = on_job_changed
+        self._on_review_ready = on_review_ready
+        self._on_job_finished = on_job_finished
         self.jobs: dict[str, VideoJob] = {}
         self.job_order: list[str] = []
         self._cancelled: set[str] = set()
@@ -40,6 +52,21 @@ class BatchPipelineManager(QObject):
         # Main task coordinator pool; stage semaphores prevent resource thrashing
         self._executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="ts-worker")
         self._rebuild_semaphores()
+
+    def _emit_job_changed(self, job_id: str) -> None:
+        self.job_changed.emit(job_id)
+        if self._on_job_changed and job_id in self.jobs:
+            self._on_job_changed(self.jobs[job_id])
+
+    def _emit_review_ready(self, job_id: str) -> None:
+        self.review_ready.emit(job_id)
+        if self._on_review_ready and job_id in self.jobs:
+            self._on_review_ready(self.jobs[job_id])
+
+    def _emit_job_finished(self, job_id: str, mp4_path: str) -> None:
+        self.job_finished.emit(job_id, mp4_path)
+        if self._on_job_finished and job_id in self.jobs:
+            self._on_job_finished(self.jobs[job_id], mp4_path)
 
     def _rebuild_semaphores(self) -> None:
         self._scrape_sem = threading.Semaphore(max(1, self.settings.max_scrape_workers))
@@ -54,7 +81,7 @@ class BatchPipelineManager(QObject):
                 self.job_order.append(job.job_id)
         self.counts_changed.emit()
         for job in jobs:
-            self.job_changed.emit(job.job_id)
+            self._emit_job_changed(job.job_id)
             self._executor.submit(self._run_phase_ingest, job.job_id)
 
     def approve_and_render(self, job_id: str) -> None:
@@ -66,7 +93,7 @@ class BatchPipelineManager(QObject):
         job.stage = JobStage.SYNTHESIZING.value
         job.progress_pct = 50.0
         job.status_detail = "Đã duyệt — đang xếp hàng tạo giọng đọc..."
-        self.job_changed.emit(job_id)
+        self._emit_job_changed(job_id)
         self.counts_changed.emit()
         self._executor.submit(self._run_phase_render, job_id)
 
@@ -85,7 +112,7 @@ class BatchPipelineManager(QObject):
         if job and job.stage not in (JobStage.COMPLETED.value, JobStage.FAILED.value):
             job.stage = JobStage.CANCELLED.value
             job.status_detail = "Đã dừng theo yêu cầu"
-            self.job_changed.emit(job_id)
+            self._emit_job_changed(job_id)
             self.counts_changed.emit()
 
     def cancel_all_active(self) -> None:
@@ -123,7 +150,7 @@ class BatchPipelineManager(QObject):
                 job.stage = JobStage.SCRAPING.value
                 job.progress_pct = 12.0
                 job.status_detail = "Đang lấy bài & bình luận..."
-                self.job_changed.emit(job_id)
+                self._emit_job_changed(job_id)
                 self.counts_changed.emit()
 
                 if job.manual_script.strip():
@@ -154,7 +181,7 @@ class BatchPipelineManager(QObject):
                 job.stage = JobStage.NORMALIZING.value
                 job.progress_pct = 35.0
                 job.status_detail = "Đang bung từ viết tắt & dựng thẻ mẫu..."
-                self.job_changed.emit(job_id)
+                self._emit_job_changed(job_id)
 
                 uses_vieneu = any(v.startswith("vieneu:") for v in job.selected_voices)
                 trans_map = normalize_segments_batch(
@@ -181,9 +208,9 @@ class BatchPipelineManager(QObject):
                 job.progress_pct = 45.0
                 job.status_detail = f"Chờ duyệt ({len(job.enabled_segments)} đoạn)"
                 logger.info("[Job #%s] Chờ bạn duyệt nội dung trước khi xuất MP4.", job_id)
-                self.job_changed.emit(job_id)
+                self._emit_job_changed(job_id)
                 self.counts_changed.emit()
-                self.review_ready.emit(job_id)
+                self._emit_review_ready(job_id)
             else:
                 self._run_phase_render(job_id)
 
@@ -192,7 +219,7 @@ class BatchPipelineManager(QObject):
             job.stage = JobStage.FAILED.value
             job.error_message = str(exc)
             job.status_detail = f"Lỗi: {exc}"
-            self.job_changed.emit(job_id)
+            self._emit_job_changed(job_id)
             self.counts_changed.emit()
 
     def _run_phase_render(self, job_id: str) -> None:
@@ -218,7 +245,7 @@ class BatchPipelineManager(QObject):
                 job.stage = JobStage.SYNTHESIZING.value
                 job.progress_pct = 62.0
                 job.status_detail = "Đang tạo giọng đọc AI đa luồng..."
-                self.job_changed.emit(job_id)
+                self._emit_job_changed(job_id)
                 self.counts_changed.emit()
 
                 router = self._make_tts_router()
@@ -245,7 +272,7 @@ class BatchPipelineManager(QObject):
                 job.stage = JobStage.RENDERING.value
                 job.progress_pct = 84.0
                 job.status_detail = "Đang ghép video 1080x1920 & trộn âm thanh..."
-                self.job_changed.emit(job_id)
+                self._emit_job_changed(job_id)
 
                 final_mp4 = compose_final_video(
                     job,
@@ -257,16 +284,16 @@ class BatchPipelineManager(QObject):
             job.progress_pct = 100.0
             job.status_detail = f"Hoàn tất ({job.total_duration_sec:.1f}s) → {final_mp4.name}"
             logger.info("[Job #%s] Xuất video thành công: %s", job_id, final_mp4)
-            self.job_changed.emit(job_id)
+            self._emit_job_changed(job_id)
             self.counts_changed.emit()
-            self.job_finished.emit(job_id, str(final_mp4))
+            self._emit_job_finished(job_id, str(final_mp4))
 
         except Exception as exc:
             logger.error("[Job #%s] Lỗi khâu xuất video: %s", job_id, exc)
             job.stage = JobStage.FAILED.value
             job.error_message = str(exc)
             job.status_detail = f"Lỗi: {exc}"
-            self.job_changed.emit(job_id)
+            self._emit_job_changed(job_id)
             self.counts_changed.emit()
 
     def _make_tts_router(self) -> TTSRouter:

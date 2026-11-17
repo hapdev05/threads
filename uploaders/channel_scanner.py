@@ -65,7 +65,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import BrowserContext, Page, sync_playwright
 
 VALID_PLATFORMS = ("youtube", "tiktok")
 
@@ -124,9 +124,40 @@ def _safe_attr(page: Page, selector: str, attr: str) -> Optional[str]:
     return loc.get_attribute(attr)
 
 
+def _goto_with_retry(page: Page, url: str, attempts: int = 2) -> None:
+    """Navigate to URL with a short retry for transient Firefox/Camoufox network resets."""
+    last_exc: Optional[Exception] = None
+    for idx in range(attempts):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts:
+                page.wait_for_timeout(1000)
+    if last_exc:
+        raise last_exc
+
+
+def _wait_youtube_auth_state(page: Page, timeout_ms: int = 20000) -> bool:
+    """Return True if logged-in `button#avatar-btn` appears, False if signed out."""
+    avatar_btn = page.locator("button#avatar-btn").first
+    sign_in_btn = page.locator('ytd-masthead a[href*="accounts.google.com/ServiceLogin"]').first
+    elapsed = 0
+    step = 400
+    while elapsed < timeout_ms:
+        if avatar_btn.count() > 0 and avatar_btn.is_visible():
+            return True
+        if elapsed >= 2000 and sign_in_btn.count() > 0 and sign_in_btn.is_visible():
+            return False
+        page.wait_for_timeout(step)
+        elapsed += step
+    return avatar_btn.count() > 0 and avatar_btn.is_visible()
+
+
 def _open_youtube_switch_account(page: Page) -> None:
     """Open YouTube home, click top-right avatar, and open Switch account submenu."""
-    page.goto("https://www.youtube.com/", wait_until="domcontentloaded")
+    _goto_with_retry(page, "https://www.youtube.com/")
     avatar_btn = page.locator("button#avatar-btn").first
     avatar_btn.wait_for(state="visible", timeout=20000)
     avatar_btn.click()
@@ -143,15 +174,64 @@ def _open_youtube_switch_account(page: Page) -> None:
     page.locator("ytd-account-item-renderer").first.wait_for(state="visible", timeout=15000)
 
 
-def _extract_current_youtube_studio_channel(page: Page, subscribers: str) -> YouTubeChannelInfo:
-    """Open YouTube Studio -> Customization -> Profile and extract channel details."""
+def _dismiss_youtube_studio_modals(page: Page) -> None:
+    """Dismiss first-time 'Welcome to YouTube Studio' or promo dialogs if present."""
+    for _ in range(3):
+        btn = page.locator(
+            "ytcp-warm-welcome-dialog #dismiss-button button, "
+            "ytcp-warm-welcome-dialog ytcp-button button, "
+            "tp-yt-paper-dialog:visible #dismiss-button button, "
+            "tp-yt-paper-dialog:visible #close-button button"
+        ).first
+        if btn.count() > 0 and btn.is_visible():
+            try:
+                btn.click(timeout=3000)
+                page.wait_for_timeout(300)
+                continue
+            except Exception:
+                pass
+        backdrop = page.locator("tp-yt-iron-overlay-backdrop.opened").first
+        if backdrop.count() > 0 and backdrop.is_visible():
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+        else:
+            break
+
+
+def _extract_current_youtube_studio_channel(page: Page, subscribers: str) -> Optional[YouTubeChannelInfo]:
+    """Open YouTube Studio -> Customization -> Profile and extract channel details.
+
+    Returns None if this Google account has not created a YouTube channel yet.
+    """
     studio_link = page.locator('ytd-multi-page-menu-renderer a[href*="studio.youtube.com"]').first
-    studio_link.wait_for(state="visible", timeout=10000)
+    try:
+        studio_link.wait_for(state="visible", timeout=8000)
+    except Exception:
+        return None
     studio_link.click()
 
     custom_link = page.locator('ytcp-navigation-drawer a[href*="/editing"]').first
-    custom_link.wait_for(state="visible", timeout=30000)
-    custom_link.click()
+    create_channel_dlg = page.locator("ytcp-channel-creation-dialog, #create-channel-button").first
+    for _ in range(60):
+        if create_channel_dlg.count() > 0 and create_channel_dlg.is_visible():
+            return None
+        if custom_link.count() > 0:
+            href = (custom_link.get_attribute("href") or "").strip()
+            if href:
+                break
+        page.wait_for_timeout(500)
+    else:
+        return None
+
+    _dismiss_youtube_studio_modals(page)
+    editing_href = (custom_link.get_attribute("href") or "").strip()
+    if editing_href.startswith("/"):
+        _goto_with_retry(page, f"https://studio.youtube.com{editing_href}")
+    elif editing_href.startswith("http"):
+        _goto_with_retry(page, editing_href)
+    else:
+        custom_link.click()
+    _dismiss_youtube_studio_modals(page)
 
     name_sel = "ytcp-channel-editing-channel-name input.ytcpChannelEditingChannelNameBrandNameInput"
     page.locator(name_sel).first.wait_for(state="visible", timeout=30000)
@@ -185,10 +265,8 @@ def _extract_current_youtube_studio_channel(page: Page, subscribers: str) -> You
 
 def scan_youtube_channels(page: Page) -> list[YouTubeChannelInfo]:
     """Scan all YouTube channels accessible in the current browser session."""
-    page.goto("https://www.youtube.com/", wait_until="domcontentloaded")
-    if page.locator("button#avatar-btn").count() == 0:
-        page.wait_for_timeout(2000)
-    if page.locator("button#avatar-btn").count() == 0:
+    _goto_with_retry(page, "https://www.youtube.com/")
+    if not _wait_youtube_auth_state(page, timeout_ms=20000):
         return []
 
     _open_youtube_switch_account(page)
@@ -215,30 +293,53 @@ def scan_youtube_channels(page: Page) -> list[YouTubeChannelInfo]:
             page.locator("button#avatar-btn").first.click()
             page.locator("ytd-multi-page-menu-renderer").first.wait_for(state="visible", timeout=10000)
 
-        channels.append(_extract_current_youtube_studio_channel(page, subscribers))
+        ch_info = _extract_current_youtube_studio_channel(page, subscribers)
+        if ch_info is not None:
+            channels.append(ch_info)
 
     return channels
 
 
 def scan_tiktok_channel(page: Page) -> Optional[TikTokChannelInfo]:
-    """Scan the logged-in TikTok profile via left sidebar Profile -> Edit profile modal."""
-    page.goto("https://www.tiktok.com/", wait_until="domcontentloaded")
+    """Scan the logged-in TikTok profile via left sidebar Profile -> Edit profile modal.
+
+    Note: Unauthenticated TikTok pages still render `<a data-e2e="nav-profile" href="/@">`
+    (empty username after `/@`) alongside `[data-e2e="top-login-button"]`. Only treat the
+    session as logged in when `href` resolves to `/@<non-empty-username>`.
+    """
+    _goto_with_retry(page, "https://www.tiktok.com/foryou")
     nav_profile = page.locator('a[data-e2e="nav-profile"]').first
-    try:
-        nav_profile.wait_for(state="visible", timeout=15000)
-    except Exception:
+    login_btns = page.locator('[data-e2e="top-login-button"], button#header-login-button, [data-e2e="nav-login-button"]')
+
+    username_slug: Optional[str] = None
+    elapsed = 0
+    step = 400
+    while elapsed < 20000:
+        if nav_profile.count() > 0:
+            href = (nav_profile.get_attribute("href") or "").strip()
+            m = re.search(r"/@([^/?#\s]+)", href)
+            if m:
+                username_slug = m.group(1)
+                break
+        if elapsed >= 2500 and login_btns.count() > 0 and login_btns.first.is_visible():
+            return None
+        page.wait_for_timeout(step)
+        elapsed += step
+
+    if not username_slug:
         return None
 
-    nav_btn = nav_profile.locator("button").first
-    if nav_btn.count() > 0:
-        nav_btn.click()
-    else:
-        href = nav_profile.get_attribute("href")
-        if href:
-            page.goto(f"https://www.tiktok.com{href}", wait_until="domcontentloaded")
+    _goto_with_retry(page, f"https://www.tiktok.com/@{username_slug}")
 
     edit_btn = page.locator('[data-e2e="edit-profile-entrance"]').first
-    edit_btn.wait_for(state="visible", timeout=20000)
+    for _ in range(50):
+        if edit_btn.count() > 0 and edit_btn.is_visible():
+            break
+        if login_btns.count() > 0 and login_btns.first.is_visible():
+            return None
+        page.wait_for_timeout(500)
+    else:
+        return None
 
     profile_url = page.url
     following_count = _safe_text(page, '[data-e2e="following-count"]')
@@ -249,81 +350,122 @@ def scan_tiktok_channel(page: Page) -> Optional[TikTokChannelInfo]:
     modal = page.locator('[role="dialog"][data-e2e="edit-profile-popup"]').first
     modal.wait_for(state="visible", timeout=10000)
 
+    uname_sel = '[data-e2e="edit-profile-username-input"] input'
+    for _ in range(20):
+        if _safe_input_value(page, uname_sel):
+            break
+        page.wait_for_timeout(200)
+
+    extracted_username = _safe_input_value(page, uname_sel) or username_slug
+    extracted_avatar = (
+        _safe_attr(page, '[data-e2e="edit-profile-avatar"] img', "src")
+        or _safe_attr(page, '[data-e2e="user-avatar"] img', "src")
+        or ""
+    )
+
     info = TikTokChannelInfo(
-        username=_safe_input_value(page, '[data-e2e="edit-profile-username-input"] input'),
-        name=_safe_input_value(page, '[data-e2e="edit-profile-name-input"] input'),
-        bio=_safe_input_value(page, 'textarea[data-e2e="edit-profile-bio-input"]'),
+        username=extracted_username,
+        name=_safe_input_value(page, '[data-e2e="edit-profile-name-input"] input') or _safe_text(page, '[data-e2e="user-subtitle"]'),
+        bio=_safe_input_value(page, 'textarea[data-e2e="edit-profile-bio-input"]') or _safe_text(page, '[data-e2e="user-bio"]'),
         profile_url=profile_url,
         profile_link=_safe_text(page, '[data-e2e="edit-profile-username-link"]'),
-        avatar_url=_safe_attr(page, '[data-e2e="edit-profile-avatar"] img', "src") or "",
+        avatar_url=extracted_avatar,
         following_count=following_count,
         followers_count=followers_count,
         likes_count=likes_count,
     )
 
-    cancel_btn = modal.locator('[data-e2e="edit-profile-cancel"]').first
-    if cancel_btn.count() > 0:
-        cancel_btn.click()
-        modal.wait_for(state="hidden", timeout=5000)
+    try:
+        close_btn = modal.locator('[data-e2e="edit-profile-close"], [data-e2e="edit-profile-cancel"]').first
+        if close_btn.count() > 0 and close_btn.is_visible():
+            close_btn.click(force=True)
+        else:
+            page.keyboard.press("Escape")
+    except Exception:
+        pass
 
     return info
+
+
+def scan_channels_in_context(
+    context: BrowserContext,
+    platforms: tuple[str, ...] = VALID_PLATFORMS,
+) -> dict[str, Any]:
+    """Scan all requested social media platforms inside an existing BrowserContext."""
+    results: dict[str, Any] = {}
+    for platform in platforms:
+        page = context.new_page()
+        try:
+            if platform == "youtube":
+                yt_channels = scan_youtube_channels(page)
+                results["youtube"] = {
+                    "ok": True,
+                    "count": len(yt_channels),
+                    "channels": [asdict(ch) for ch in yt_channels],
+                }
+                if not yt_channels:
+                    results["youtube"]["hint"] = (
+                        f"No logged-in YouTube avatar found at {page.url}. "
+                        "Check --user-data-dir / --profile-directory or log in first."
+                    )
+            elif platform == "tiktok":
+                tt_channel = scan_tiktok_channel(page)
+                results["tiktok"] = {
+                    "ok": True,
+                    "logged_in": tt_channel is not None,
+                    "channel": asdict(tt_channel) if tt_channel else None,
+                }
+                if tt_channel is None:
+                    results["tiktok"]["hint"] = (
+                        f"No logged-in TikTok nav-profile found at {page.url}. "
+                        "Check --user-data-dir / --profile-directory or log in first."
+                    )
+        except Exception as exc:
+            results[platform] = {"ok": False, "error": str(exc)}
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+    return results
 
 
 def scan_all_channels(
     platforms: tuple[str, ...] = VALID_PLATFORMS,
     user_data_dir: str = "./chrome_profile",
+    profile_directory: Optional[str] = None,
     cdp_url: Optional[str] = None,
     headless: bool = False,
 ) -> dict[str, Any]:
     """Scan all requested social media platforms in a shared Chrome profile."""
-    results: dict[str, Any] = {}
-
     with sync_playwright() as p:
         if cdp_url:
             browser = p.chromium.connect_over_cdp(cdp_url, no_defaults=True)
             context = browser.contexts[0]
             close_context = False
         else:
+            launch_args = [f"--profile-directory={profile_directory}"] if profile_directory else []
             context = p.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 headless=headless,
                 channel="chrome",
+                viewport={"width": 1440, "height": 900},
+                args=launch_args,
             )
             close_context = True
 
         try:
-            for platform in platforms:
-                page = context.new_page()
-                try:
-                    if platform == "youtube":
-                        yt_channels = scan_youtube_channels(page)
-                        results["youtube"] = {
-                            "ok": True,
-                            "count": len(yt_channels),
-                            "channels": [asdict(ch) for ch in yt_channels],
-                        }
-                    elif platform == "tiktok":
-                        tt_channel = scan_tiktok_channel(page)
-                        results["tiktok"] = {
-                            "ok": True,
-                            "logged_in": tt_channel is not None,
-                            "channel": asdict(tt_channel) if tt_channel else None,
-                        }
-                except Exception as exc:
-                    results[platform] = {"ok": False, "error": str(exc)}
-                finally:
-                    page.close()
+            return scan_channels_in_context(context, platforms=platforms)
         finally:
             if close_context:
                 context.close()
-
-    return results
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scan YouTube & TikTok channels in a Chrome profile.")
     parser.add_argument("--platforms", nargs="+", choices=VALID_PLATFORMS, default=list(VALID_PLATFORMS), help="Platforms to scan.")
     parser.add_argument("--user-data-dir", default="./chrome_profile", help="Playwright persistent profile directory.")
+    parser.add_argument("--profile-directory", default=None, help="Chrome sub-profile folder name (e.g. 'Default', 'Profile 1').")
     parser.add_argument("--cdp-url", default=None, help="Optional Chrome DevTools CDP URL (e.g. http://localhost:9222).")
     parser.add_argument("--headless", action="store_true", help="Run browser in headless mode.")
     parser.add_argument("--output", default=None, help="Optional JSON file path to save scan results.")
@@ -332,6 +474,7 @@ def main() -> None:
     results = scan_all_channels(
         platforms=tuple(args.platforms),
         user_data_dir=args.user_data_dir,
+        profile_directory=args.profile_directory,
         cdp_url=args.cdp_url,
         headless=args.headless,
     )

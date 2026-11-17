@@ -93,10 +93,18 @@ export function MetadataForm({
     );
   };
 
-  const commitTag = () => {
-    const cleaned = tagDraft.trim().replace(/^#+/, "");
-    if (cleaned && !keywords.includes(cleaned)) {
-      onChangeKeywords([...keywords, cleaned]);
+  const commitTag = (rawInput?: string) => {
+    const source = rawInput !== undefined ? rawInput : tagDraft;
+    const parts = source
+      .split(/[,，\n]+/)
+      .map((s) => s.trim().replace(/^#+/, "").trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      const merged = [...keywords];
+      for (const p of parts) {
+        if (!merged.includes(p)) merged.push(p);
+      }
+      onChangeKeywords(merged);
     }
     setTagDraft("");
   };
@@ -316,7 +324,7 @@ export function MetadataForm({
                       onChangeKeywords(keywords.slice(0, -1));
                     }
                   }}
-                  onBlur={commitTag}
+                  onBlur={() => commitTag()}
                 />
               </div>
             </div>

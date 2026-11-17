@@ -1,6 +1,10 @@
 import type {
+  GeneratedVideoItem,
+  GeneratePayload,
+  GenerationJob,
   PublishJob,
   PublishPayload,
+  SegmentItemDTO,
   SocialChannel,
   StoredThumbnail,
   StoredVideo,
@@ -99,4 +103,47 @@ export async function retryPublishJob(jobId: string): Promise<PublishJob> {
   });
   const data = await parseJson<{ job: PublishJob }>(res);
   return data.job;
+}
+
+export async function submitGenerateJobs(payload: GeneratePayload): Promise<GenerationJob[]> {
+  const res = await fetch("/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ jobs: GenerationJob[] }>(res);
+  return data.jobs;
+}
+
+export async function fetchGenerateJobs(): Promise<GenerationJob[]> {
+  const res = await fetch("/api/generate/jobs");
+  const data = await parseJson<{ jobs: GenerationJob[] }>(res);
+  return data.jobs;
+}
+
+export async function approveGenerateJob(
+  jobId: string,
+  segments?: Pick<SegmentItemDTO, "seg_id" | "spoken_text" | "enabled">[]
+): Promise<GenerationJob> {
+  const res = await fetch(`/api/generate/jobs/${encodeURIComponent(jobId)}/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ segments }),
+  });
+  const data = await parseJson<{ job: GenerationJob }>(res);
+  return data.job;
+}
+
+export async function cancelGenerateJob(jobId: string): Promise<GenerationJob> {
+  const res = await fetch(`/api/generate/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
+  const data = await parseJson<{ job: GenerationJob }>(res);
+  return data.job;
+}
+
+export async function fetchGeneratedVideos(): Promise<GeneratedVideoItem[]> {
+  const res = await fetch("/api/generated-videos");
+  const data = await parseJson<{ videos: GeneratedVideoItem[] }>(res);
+  return data.videos;
 }

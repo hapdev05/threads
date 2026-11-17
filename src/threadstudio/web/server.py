@@ -12,10 +12,17 @@ import webbrowser
 from aiohttp import web
 
 from ..core.config import AppSettings, project_root
-from ..services.browser_provider import get_provider, list_providers, register_provider
+from ..services.browser_provider import (
+    get_provider,
+    list_providers,
+    load_dotenv_if_present,
+    register_provider,
+    resolve_browser_headless,
+)
 from ..services.camoufox_provider import CamoufoxProvider
 from ..services.channel_store import PLATFORM_LABELS, ChannelStore, SocialChannel
 from ..services.donut_provider import DonutProvider
+from .generation_manager import GenerationManager
 from .job_manager import JobManager
 from .upload_store import UploadStore
 
@@ -78,6 +85,7 @@ def create_app(
     channel_store: ChannelStore | None = None,
     upload_store: UploadStore | None = None,
     job_manager: JobManager | None = None,
+    generation_manager: GenerationManager | None = None,
     dist_dir: Path | None = None,
     register_default_providers: bool = True,
 ) -> web.Application:
@@ -88,6 +96,26 @@ def create_app(
     live_channels = _LiveChannelStore(channel_store or ChannelStore())
     uploads = upload_store or UploadStore(output_dir=cfg.resolved_output_root())
     jobs = job_manager or JobManager()
+    gen_mgr = generation_manager or GenerationManager(cfg, emit_event=jobs.emit_event)
+
+    def _sync_sidecar_on_publish_finish(job_dict: dict) -> None:
+        if job_dict.get("source_type") != "output":
+            return
+        source_id = str(job_dict.get("source_id") or "")
+        if not source_id:
+            return
+        channels = job_dict.get("channels") or []
+        links = [str(c.get("video_link")) for c in channels if c.get("video_link")]
+        any_ok = any(c.get("status") == "success" for c in channels)
+        gen_mgr.update_sidecar_publish_status(
+            source_id,
+            "published" if any_ok else "pending",
+            links=links,
+        )
+
+    if jobs._on_job_finished is None:
+        jobs._on_job_finished = _sync_sidecar_on_publish_finish
+
     frontend_dist = (dist_dir or (project_root() / "web" / "dist")).resolve()
 
     app = web.Application(
@@ -116,6 +144,7 @@ def create_app(
                 "service": "threads-studio-web-publisher",
                 "providers": provs,
                 "supported_platforms": sorted(SUPPORTED_PLATFORMS),
+                "browser_headless": resolve_browser_headless(default=False),
             }
         )
 
@@ -267,7 +296,13 @@ def create_app(
         channel_uids = [str(u).strip() for u in (body.get("channel_uids") or []) if str(u).strip()]
         title = str(body.get("title", "")).strip()
         description = str(body.get("description", ""))
-        keywords = [str(k).strip() for k in (body.get("keywords") or []) if str(k).strip()]
+        raw_keywords = body.get("keywords") or []
+        keywords: list[str] = []
+        for item in raw_keywords:
+            for part in str(item).split(","):
+                cleaned = part.strip().lstrip("#").strip()
+                if cleaned and cleaned not in keywords:
+                    keywords.append(cleaned)
         visibility = str(body.get("visibility", "PUBLIC")).upper()
         if visibility not in ("PUBLIC", "PRIVATE", "UNLISTED"):
             visibility = "PUBLIC"
@@ -310,17 +345,86 @@ def create_app(
             thumbnail_id=thumbnail_id,
             thumbnail_path=thumbnail_path,
         )
+        if stored.source_type == "output":
+            gen_mgr.update_sidecar_publish_status(stored.source_id, "publishing")
         return web.json_response({"job": job}, status=202)
+
+    def _resolve_retry_paths(orig) -> tuple[str, str | None]:
+        stored = uploads.resolve_source(orig.source_type, orig.source_id)
+        thumb_path = str(uploads.resolve_thumbnail(orig.thumbnail_id)) if orig.thumbnail_id else None
+        return str(stored.path), thumb_path
 
     async def handle_retry_job(request: web.Request) -> web.Response:
         job_id = request.match_info["job_id"]
         try:
-            new_job = jobs.retry_failed_channels(job_id, live_channels.resolve_uids)
+            new_job = jobs.retry_failed_channels(
+                job_id,
+                live_channels.resolve_uids,
+                resolve_paths=_resolve_retry_paths,
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except (FileNotFoundError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"job": new_job}, status=202)
+
+    # --- Video Generation & Sidecar Grid Handlers ---
+    async def handle_generate(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+
+        urls = [str(u).strip() for u in (body.get("urls") or []) if str(u).strip()]
+        if not urls:
+            return web.json_response({"error": "Vui lòng dán ít nhất 1 link Threads."}, status=400)
+
+        created = gen_mgr.enqueue_urls(
+            urls=urls,
+            comment_mode=str(body.get("comment_mode") or cfg.comment_mode),
+            max_comments=int(body.get("max_comments") or cfg.max_comments),
+            voice_speed=float(body.get("voice_speed") or cfg.voice_speed),
+            hide_username=bool(body.get("hide_username", False)),
+            require_review=bool(body.get("require_review", True)),
+            layout_dict=body.get("layout") if isinstance(body.get("layout"), dict) else None,
+        )
+        return web.json_response({"jobs": created}, status=202)
+
+    async def handle_list_gen_jobs(_request: web.Request) -> web.Response:
+        return web.json_response({"jobs": gen_mgr.list_jobs()})
+
+    async def handle_get_gen_job(request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        job = gen_mgr.get_job(job_id)
+        if job is None:
+            return web.json_response({"error": "Không tìm thấy job tạo video."}, status=404)
+        return web.json_response({"job": job})
+
+    async def handle_approve_gen_job(request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        edited = body.get("segments") if isinstance(body, dict) else None
+        try:
+            job = gen_mgr.approve_job(job_id, edited_segments=edited)
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        return web.json_response({"job": new_job}, status=202)
+        return web.json_response({"job": job})
+
+    async def handle_cancel_gen_job(request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        try:
+            job = gen_mgr.cancel_job(job_id)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response({"job": job})
+
+    async def handle_generated_videos(_request: web.Request) -> web.Response:
+        return web.json_response({"videos": gen_mgr.list_generated_videos()})
 
     async def handle_events(request: web.Request) -> web.StreamResponse:
         resp = web.StreamResponse(
@@ -335,7 +439,14 @@ def create_app(
         await resp.prepare(request)
         q = jobs.subscribe()
         try:
-            init_payload = json.dumps({"jobs": jobs.list_jobs()}, ensure_ascii=False)
+            init_payload = json.dumps(
+                {
+                    "jobs": jobs.list_jobs(),
+                    "gen_jobs": gen_mgr.list_jobs(),
+                    "generated_videos": gen_mgr.list_generated_videos(),
+                },
+                ensure_ascii=False,
+            )
             await resp.write(f"event: snapshot\ndata: {init_payload}\n\n".encode("utf-8"))
             while True:
                 try:
@@ -386,6 +497,12 @@ def create_app(
     app.router.add_get("/api/jobs/{job_id}", handle_get_job)
     app.router.add_post("/api/publish", handle_publish)
     app.router.add_post("/api/jobs/{job_id}/retry", handle_retry_job)
+    app.router.add_post("/api/generate", handle_generate)
+    app.router.add_get("/api/generate/jobs", handle_list_gen_jobs)
+    app.router.add_get("/api/generate/jobs/{job_id}", handle_get_gen_job)
+    app.router.add_post("/api/generate/jobs/{job_id}/approve", handle_approve_gen_job)
+    app.router.add_post("/api/generate/jobs/{job_id}/cancel", handle_cancel_gen_job)
+    app.router.add_get("/api/generated-videos", handle_generated_videos)
 
     app.router.add_get("/", handle_spa)
     app.router.add_get("/{tail:.*}", handle_spa)
@@ -393,10 +510,15 @@ def create_app(
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8081, open_browser: bool = True) -> None:
+    load_dotenv_if_present()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     app = create_app()
     url = f"http://{host}:{port}"
-    logger.info("Threads Studio Web Publisher đang chạy tại %s", url)
+    logger.info(
+        "Threads Studio Web Publisher đang chạy tại %s (BROWSER_HEADLESS=%s)",
+        url,
+        resolve_browser_headless(default=False),
+    )
 
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open_new_tab(url)).start()

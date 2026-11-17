@@ -90,3 +90,89 @@ export interface MetadataPreset {
   keywords: string[];
   visibility: "PUBLIC" | "PRIVATE" | "UNLISTED";
 }
+
+export type CommentMode = "author_only" | "top_likes_no_author" | "top_likes_with_author";
+
+export interface LayoutConfig {
+  card_x_pct: number;
+  card_y_pct: number;
+  card_scale_pct: number;
+  card_radius_px: number;
+  card_theme: "light" | "dark";
+  hide_username: boolean;
+  sub_enabled: boolean;
+  sub_x_pct: number;
+  sub_y_pct: number;
+  sub_w_pct: number;
+  sub_h_pct: number;
+  sub_radius_px: number;
+  sub_fit: "cover" | "contain";
+}
+
+export interface SegmentItemDTO {
+  seg_id: string;
+  is_root_post: boolean;
+  username: string;
+  raw_text: string;
+  spoken_text: string;
+  enabled: boolean;
+  likes: number;
+  voice_id: string;
+}
+
+export type GenerationStage =
+  | "queued"
+  | "scraping"
+  | "normalizing"
+  | "awaiting_review"
+  | "synthesizing"
+  | "rendering"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface GenerationJob {
+  job_id: string;
+  source_url: string;
+  title_slug: string;
+  created_at: string;
+  stage: GenerationStage;
+  stage_label: string;
+  progress_pct: number;
+  status_detail: string;
+  error_message: string;
+  require_review: boolean;
+  comment_mode: CommentMode;
+  max_comments: number;
+  voice_speed: number;
+  total_duration_sec: number;
+  video_rel_path: string;
+  preview_url: string;
+  segments: SegmentItemDTO[];
+}
+
+export interface GeneratePayload {
+  urls: string[];
+  comment_mode: CommentMode;
+  max_comments: number;
+  voice_speed: number;
+  hide_username: boolean;
+  require_review: boolean;
+  layout: LayoutConfig;
+}
+
+export interface GeneratedVideoItem {
+  id: string;
+  title: string;
+  description: string;
+  keywords: string[];
+  source_url: string;
+  video_rel_path: string;
+  filename: string;
+  size_bytes: number;
+  duration_sec: number;
+  publish_status: "pending" | "publishing" | "published";
+  published_links: string[];
+  created_at: string;
+  preview_url: string;
+}

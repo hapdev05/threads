@@ -16,7 +16,7 @@ import uuid
 from playwright.sync_api import BrowserContext
 
 from ..core.config import project_root
-from .browser_provider import BrowserProfile
+from .browser_provider import BrowserProfile, resolve_browser_headless
 
 T = TypeVar("T")
 
@@ -282,8 +282,9 @@ class CamoufoxProvider:
             self._write_meta(profile_id, meta)
             return actor
 
-    def start_profile(self, profile_id: str, *, headless: bool = False) -> None:
-        self._get_or_start_actor(profile_id, headless=headless)
+    def start_profile(self, profile_id: str, *, headless: bool | None = None) -> None:
+        resolved = resolve_browser_headless(default=False) if headless is None else headless
+        self._get_or_start_actor(profile_id, headless=resolved)
 
     def kill_profile(self, profile_id: str) -> None:
         with self._lock:
@@ -304,7 +305,7 @@ class CamoufoxProvider:
         task: Callable[[BrowserContext], T],
         *,
         auto_start: bool = True,
-        headless: bool = False,
+        headless: bool | None = None,
     ) -> T:
         with self._lock:
             self._prune_dead_actors()
@@ -313,6 +314,7 @@ class CamoufoxProvider:
         if actor is None or not actor.is_alive():
             if not auto_start:
                 raise RuntimeError(f"Camoufox profile '{profile_id}' chưa được bật.")
-            actor = self._get_or_start_actor(profile_id, headless=headless)
+            resolved = resolve_browser_headless(default=False) if headless is None else headless
+            actor = self._get_or_start_actor(profile_id, headless=resolved)
 
         return actor.submit(task)
