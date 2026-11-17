@@ -1,0 +1,458 @@
+"""YouTube Studio Automated Video Uploader (Playwright, hỗ trợ đa ngôn ngữ VI/EN).
+
+================================================================================
+1. MÔ TẢ TỔNG QUAN
+================================================================================
+Script tự động hóa toàn bộ quy trình đăng video lên YouTube Studio thông qua
+Playwright. Tất cả selector đều sử dụng ID, `name`, `test-id` và cấu trúc
+Polymer Web Component ổn định, giúp chạy chính xác trên cả giao diện tiếng Việt
+lẫn tiếng Anh mà không phụ thuộc vào nhãn văn bản.
+
+================================================================================
+2. TÍNH NĂNG & CÁC THAM SỐ HỖ TRỢ (`UploadConfig`)
+================================================================================
+- Khởi tạo & File:
+  + `channel_id` (str, bắt buộc): ID kênh YouTube (vd: "UCcsIJZX8rKdQNdU1mm6NN9Q").
+  + `video_path` (str, bắt buộc): Đường dẫn tới file video cần upload.
+- Thông tin cơ bản (Details):
+  + `title` (str | None): Tiêu đề video (tối đa 100 ký tự trên YouTube).
+  + `description` (str | None): Mô tả chi tiết video.
+  + `thumbnail_path` (str | None): Ảnh thumbnail tùy chỉnh (tự bỏ qua nếu là Shorts).
+  + `playlists` (list[str]): Danh sách tên playlist cần tích chọn.
+  + `made_for_kids` (bool, mặc định False): Nội dung dành cho trẻ em hay không.
+  + `age_restricted` (bool | None): Giới hạn độ tuổi 18+.
+- Cấu hình nâng cao (SHOW MORE):
+  + `paid_promotion` (bool | None): Video có chứa nội dung quảng cáo trả tiền.
+  + `altered_content` (bool | None): Nội dung có sử dụng AI / chỉnh sửa tổng hợp.
+  + `auto_chapters`, `featured_places`, `auto_concepts` (bool | None).
+  + `tags` (list[str]): Danh sách thẻ từ khóa (không kèm dấu `#`).
+  + `video_language`, `title_desc_language` (str | None): Mã BCP-47 (vd: "vi", "en", "zxx").
+  + `caption_certification` (str | None): `test-id` chứng nhận phụ đề.
+  + `recorded_date` (str | None): Ngày quay (vd: "Nov 20, 2026").
+  + `video_location` (str | None): Địa điểm quay (tự chọn gợi ý đầu tiên).
+  + `license` (str | None): "VIDEO_LICENSE_STANDARD" | "VIDEO_LICENSE_CREATIVE_COMMONS".
+  + `allow_embedding`, `notify_subscribers` (bool | None).
+  + `shorts_remixing` (str | None): "REMIX_SOURCE_OPTION_OPT_IN" |
+    "REMIX_SOURCE_OPTION_VISUAL_OPT_OUT_AND_PERFORM_ACTIONS".
+  + `category` (str | None): `test-id` danh mục (vd: "CREATOR_VIDEO_CATEGORY_PEOPLE").
+  + `comments_state`, `comment_moderation`, `allowed_commenters`, `comment_sort`, `show_likes`.
+- Chế độ hiển thị & Lịch đăng (Visibility):
+  + `visibility` (str, mặc định "PRIVATE"): "PRIVATE" | "UNLISTED" | "PUBLIC" | "SCHEDULE".
+  + `schedule_date` (str | None): Ngày hẹn giờ (vd: "Nov 20, 2026").
+  + `schedule_time` (str | None): Giờ hẹn giờ (vd: "18:30").
+  + `schedule_timezone` (str | None): Index `test-id` ("0".."83") hoặc chuỗi ("GMT+0700").
+  + `dry_run` (bool, mặc định False): True để điền toàn bộ form nhưng không bấm Save/Publish.
+- Kết quả trả về (`UploadResult`): `video_link`, `original_filename`, `visibility`.
+
+================================================================================
+3. HƯỚNG DẪN SỬ DỤNG CHI TIẾT
+================================================================================
+Cách 1 — Chạy qua CLI với profile Chrome riêng (lần đầu đăng nhập Google thủ công):
+  python3 uploaders/youtube_uploader.py \\
+    --config uploaders/example_config.json \\
+    --user-data-dir ./chrome_profile
+
+Cách 2 — Kết nối vào Chrome đang mở sẵn qua CDP (--remote-debugging-port=9222):
+  python3 uploaders/youtube_uploader.py \\
+    --config uploaders/example_config.json \\
+    --cdp-url http://localhost:9222
+
+Cách 3 — Import trực tiếp trong Python:
+  from uploaders.youtube_uploader import UploadConfig, upload_youtube_video
+  # Gọi upload_youtube_video(page, UploadConfig(...)) với Playwright `page` đã có session.
+
+Tùy chọn CLI:
+  --config         Đường dẫn file JSON chứa UploadConfig (bắt buộc).
+  --user-data-dir  Thư mục lưu session Chrome (mặc định: ./chrome_profile).
+  --cdp-url        URL debug của Chrome đang chạy (bỏ qua --user-data-dir nếu dùng).
+  --headless       Chạy ẩn trình duyệt (chỉ dùng khi đã có sẵn session đăng nhập).
+
+================================================================================
+4. LƯU Ý VẬN HÀNH
+================================================================================
+- Với video Shorts (dọc), YouTube Studio Web thường không hiển thị ô upload custom
+  thumbnail; script đã có kiểm tra an toàn để không bị lỗi nếu `thumbnail_path` được truyền.
+- Không chạy đồng thời 2 tiến trình dùng chung 1 thư mục `--user-data-dir`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from playwright.sync_api import Locator, Page, sync_playwright
+
+
+@dataclass
+class UploadConfig:
+    """All configurable parameters for uploading a video to YouTube Studio."""
+
+    channel_id: str
+    video_path: str
+
+    # Basic details
+    title: Optional[str] = None
+    description: Optional[str] = None
+    thumbnail_path: Optional[str] = None
+    playlists: list[str] = field(default_factory=list)
+    made_for_kids: bool = False
+    age_restricted: Optional[bool] = None
+
+    # SHOW MORE -> Paid promotion & AI
+    paid_promotion: Optional[bool] = None
+    altered_content: Optional[bool] = None
+
+    # SHOW MORE -> Automatic features
+    auto_chapters: Optional[bool] = None
+    featured_places: Optional[bool] = None
+    auto_concepts: Optional[bool] = None
+
+    # SHOW MORE -> Tags & Languages
+    tags: list[str] = field(default_factory=list)
+    video_language: Optional[str] = None          # BCP-47 test-id, e.g. "vi", "en", "zxx"
+    caption_certification: Optional[str] = None   # e.g. "VIDEO_UNCAPTIONED_REASON_UNNECESSARY_OR_NOT_SET"
+    title_desc_language: Optional[str] = None     # BCP-47 test-id, e.g. "vi", "en"
+
+    # SHOW MORE -> Recording date & location
+    recorded_date: Optional[str] = None           # Formatted per Studio locale, e.g. "Nov 17, 2026"
+    video_location: Optional[str] = None
+
+    # SHOW MORE -> License, embedding, notifications, remixing, category
+    license: Optional[str] = None                 # "VIDEO_LICENSE_STANDARD" | "VIDEO_LICENSE_CREATIVE_COMMONS"
+    allow_embedding: Optional[bool] = None
+    notify_subscribers: Optional[bool] = None
+    shorts_remixing: Optional[str] = None         # "REMIX_SOURCE_OPTION_OPT_IN" | "REMIX_SOURCE_OPTION_VISUAL_OPT_OUT_AND_PERFORM_ACTIONS"
+    category: Optional[str] = None                # e.g. "CREATOR_VIDEO_CATEGORY_MUSIC"
+
+    # SHOW MORE -> Comments & ratings
+    comments_state: Optional[str] = None          # "COMMENTS_ENABLEMENT_STATE_ON" | "..._PAUSED" | "..._OFF"
+    comment_moderation: Optional[str] = None      # "COMMENTS_MODERATION_TYPE_ALLOW_ALL" | "..._AUTOMOD" | "..._AUTOMOD_HOLD_MORE" | "..._HOLD_ALL"
+    allowed_commenters: Optional[str] = None      # "ALLOWED_COMMENTER_MODE_ANYONE" | "..._SUBSCRIBERS_MEMBERS_APPROVED_USERS"
+    comment_sort: Optional[str] = None            # "VIDEO_COMMENT_SORT_ORDER_TOP" | "..._LATEST"
+    show_likes: Optional[bool] = None
+
+    # Visibility & Schedule
+    visibility: str = "PRIVATE"                   # "PRIVATE" | "UNLISTED" | "PUBLIC" | "SCHEDULE"
+    schedule_date: Optional[str] = None           # e.g. "Nov 20, 2026" or "20/11/2026"
+    schedule_time: Optional[str] = None           # e.g. "18:00" or "6:00 PM"
+    schedule_timezone: Optional[str] = None       # test-id index ("0".."83") or substring e.g. "GMT+0700"
+    dry_run: bool = False
+
+
+@dataclass
+class UploadResult:
+    """Metadata extracted from YouTube Studio after upload/save."""
+
+    video_link: str
+    original_filename: str
+    visibility: str
+
+
+def _click_radio(scope: Locator | Page, selector: str) -> None:
+    """Scroll to a Polymer radio button and click it until checked."""
+    radio = scope.locator(selector).first
+    radio.scroll_into_view_if_needed()
+    radio.wait_for(state="visible")
+    if radio.get_attribute("aria-checked") != "true":
+        radio.click()
+
+
+def _set_checkbox(scope: Locator | Page, selector: str, checked: Optional[bool]) -> None:
+    """Set a ytcp-checkbox-lit / ytcp-form-checkbox `#checkbox` to the desired state."""
+    if checked is None:
+        return
+    box = scope.locator(selector).first
+    box.scroll_into_view_if_needed()
+    box.wait_for(state="visible")
+    is_checked = box.get_attribute("aria-checked") == "true"
+    if is_checked != checked:
+        box.click()
+
+
+def _select_dropdown_by_testid(page: Page, trigger_selector: str, test_id: Optional[str]) -> None:
+    """Open a ytcp dropdown trigger and pick an option by its language-independent `test-id`."""
+    if not test_id:
+        return
+    trigger = page.locator(trigger_selector).first
+    trigger.scroll_into_view_if_needed()
+    trigger.wait_for(state="visible")
+    trigger.click()
+
+    option = page.locator(f'tp-yt-paper-dialog tp-yt-paper-item[test-id="{test_id}"]').last
+    option.wait_for(state="visible")
+    option.scroll_into_view_if_needed()
+    option.click()
+
+
+def _fill_contenteditable(scope: Locator, selector: str, value: Optional[str]) -> None:
+    """Replace text inside a YouTube Studio contenteditable textbox."""
+    if value is None:
+        return
+    box = scope.locator(selector).first
+    box.scroll_into_view_if_needed()
+    box.wait_for(state="visible")
+    box.click()
+    box.press("ControlOrMeta+a")
+    box.press("Backspace")
+    box.fill(value)
+
+
+def _select_playlists(page: Page, dialog: Locator, playlists: list[str]) -> None:
+    """Open the playlist selector and check each requested playlist by name."""
+    if not playlists:
+        return
+    trigger = dialog.locator("ytcp-video-metadata-playlists ytcp-dropdown-trigger div[role='button']").first
+    trigger.scroll_into_view_if_needed()
+    trigger.click()
+
+    pl_dialog = page.locator("ytcp-playlist-dialog")
+    pl_dialog.wait_for(state="visible")
+    for name in playlists:
+        item = pl_dialog.locator("ytcp-checkbox-group#checkbox-group label", has_text=name).first
+        if item.count() > 0:
+            checkbox = item.locator("..").locator("#checkbox").first
+            if checkbox.get_attribute("aria-checked") != "true":
+                checkbox.click()
+
+    pl_dialog.locator("ytcp-button.done-button button").click()
+    pl_dialog.wait_for(state="hidden")
+
+
+def _fill_tags(dialog: Locator, tags: list[str]) -> None:
+    """Add keyword tags into `#tags-container input#text-input`."""
+    if not tags:
+        return
+    tag_input = dialog.locator("#tags-container input#text-input").first
+    tag_input.scroll_into_view_if_needed()
+    tag_input.wait_for(state="visible")
+    for tag in tags:
+        tag_input.fill(tag)
+        tag_input.press("Enter")
+
+
+def _set_recorded_date(page: Page, dialog: Locator, date_str: Optional[str]) -> None:
+    """Set recording date via `ytcp-date-picker`."""
+    if not date_str:
+        return
+    trigger = dialog.locator("#recorded-date ytcp-dropdown-trigger div[role='button']").first
+    trigger.scroll_into_view_if_needed()
+    trigger.click()
+
+    date_input = page.locator("ytcp-date-picker tp-yt-paper-input#textbox input").last
+    date_input.wait_for(state="visible")
+    date_input.fill(date_str)
+    date_input.press("Enter")
+
+
+def _set_video_location(dialog: Locator, location: Optional[str]) -> None:
+    """Type video location and pick the first autocomplete suggestion."""
+    if not location:
+        return
+    loc_input = dialog.locator("#location input[type='text']").first
+    loc_input.scroll_into_view_if_needed()
+    loc_input.fill(location)
+
+    first_result = dialog.locator("#location #search-results tp-yt-paper-item").first
+    first_result.wait_for(state="visible", timeout=5000)
+    first_result.click()
+
+
+def _configure_advanced_section(page: Page, dialog: Locator, cfg: UploadConfig) -> None:
+    """Expand SHOW MORE and apply all advanced metadata settings."""
+    toggle_btn = dialog.locator("ytcp-video-metadata-editor #toggle-button button").first
+    toggle_btn.scroll_into_view_if_needed()
+    toggle_btn.click()
+    dialog.locator("ytcp-video-metadata-editor-advanced").wait_for(state="visible")
+
+    if cfg.paid_promotion is not None:
+        name = "VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY" if cfg.paid_promotion else "VIDEO_PAID_PRODUCT_PLACEMENT_NO"
+        _click_radio(dialog, f'ytcp-paid-product-placement-select tp-yt-paper-radio-button[name="{name}"]')
+
+    if cfg.altered_content is not None:
+        name = "VIDEO_HAS_ALTERED_CONTENT_YES" if cfg.altered_content else "VIDEO_HAS_ALTERED_CONTENT_NO"
+        _click_radio(dialog, f'#altered-content tp-yt-paper-radio-button[name="{name}"]')
+
+    _set_checkbox(dialog, "ytcp-video-metadata-editor-advanced ytcp-form-checkbox:nth-of-type(1) #checkbox", cfg.auto_chapters)
+    _set_checkbox(dialog, "ytcp-checkbox-lit#has-autoplaces-mentioned-checkbox #checkbox", cfg.featured_places)
+    _set_checkbox(dialog, "ytcp-video-metadata-editor-advanced ytcp-form-checkbox:nth-of-type(2) #checkbox", cfg.auto_concepts)
+
+    _fill_tags(dialog, cfg.tags)
+
+    _select_dropdown_by_testid(page, "#language-input ytcp-dropdown-trigger div[role='button']", cfg.video_language)
+    _select_dropdown_by_testid(page, "#uncaptioned-reason ytcp-dropdown-trigger div[role='button']", cfg.caption_certification)
+    _select_dropdown_by_testid(
+        page,
+        "#language-subtitles-cc ytcp-form-language-input:nth-of-type(2) ytcp-dropdown-trigger div[role='button']",
+        cfg.title_desc_language,
+    )
+
+    _set_recorded_date(page, dialog, cfg.recorded_date)
+    _set_video_location(dialog, cfg.video_location)
+
+    _select_dropdown_by_testid(page, "#license ytcp-dropdown-trigger div[role='button']", cfg.license)
+    _set_checkbox(dialog, "ytcp-form-checkbox#allow-embed #checkbox", cfg.allow_embedding)
+    _set_checkbox(dialog, "ytcp-checkbox-lit#notify-subscribers #checkbox", cfg.notify_subscribers)
+
+    if cfg.shorts_remixing:
+        _click_radio(dialog, f'ytcp-video-metadata-remix-settings tp-yt-paper-radio-button[name="{cfg.shorts_remixing}"]')
+
+    _select_dropdown_by_testid(page, "#category ytcp-dropdown-trigger div[role='button']", cfg.category)
+
+    _select_dropdown_by_testid(page, "#enablement-state-select ytcp-dropdown-trigger div[role='button']", cfg.comments_state)
+    _select_dropdown_by_testid(page, "#moderation-type-select ytcp-dropdown-trigger div[role='button']", cfg.comment_moderation)
+    _select_dropdown_by_testid(page, "#allowed-commenter-mode-select ytcp-dropdown-trigger div[role='button']", cfg.allowed_commenters)
+    _select_dropdown_by_testid(page, ".comment-sort-options ytcp-dropdown-trigger div[role='button']", cfg.comment_sort)
+    _set_checkbox(dialog, "ytcp-form-checkbox.allow-ratings #checkbox", cfg.show_likes)
+
+
+def _configure_visibility(page: Page, dialog: Locator, cfg: UploadConfig) -> None:
+    """Select Private / Unlisted / Public or Schedule with date, time, and timezone."""
+    mode = cfg.visibility.upper()
+    if mode in ("PRIVATE", "UNLISTED", "PUBLIC"):
+        _click_radio(dialog, f'tp-yt-paper-radio-button[name="{mode}"]')
+        return
+
+    if mode != "SCHEDULE":
+        raise ValueError(f"Unsupported visibility mode: {cfg.visibility}")
+
+    _click_radio(dialog, 'tp-yt-paper-radio-button#schedule-radio-button[name="SCHEDULE"]')
+    scheduler = dialog.locator("ytcp-visibility-scheduler")
+    scheduler.wait_for(state="visible")
+
+    if cfg.schedule_date:
+        date_trigger = scheduler.locator("ytcp-datetime-picker #datepicker-trigger ytcp-dropdown-trigger div[role='button']").first
+        date_trigger.click()
+        date_input = page.locator("ytcp-date-picker tp-yt-paper-input#textbox input").last
+        date_input.wait_for(state="visible")
+        date_input.fill(cfg.schedule_date)
+        date_input.press("Enter")
+
+    if cfg.schedule_time:
+        time_input = scheduler.locator("ytcp-datetime-picker #time-of-day-container tp-yt-paper-input#textbox input").first
+        time_input.wait_for(state="visible")
+        time_input.fill(cfg.schedule_time)
+        time_input.press("Enter")
+
+    if cfg.schedule_timezone:
+        tz_btn = scheduler.locator("#timezone-select-button button").first
+        tz_btn.click()
+        tz_dialog = page.locator("tp-yt-paper-dialog").last
+        tz_dialog.wait_for(state="visible")
+        if cfg.schedule_timezone.isdigit():
+            tz_item = tz_dialog.locator(f'tp-yt-paper-item[test-id="{cfg.schedule_timezone}"]').first
+        else:
+            tz_item = tz_dialog.locator("tp-yt-paper-item", has_text=cfg.schedule_timezone).first
+        tz_item.scroll_into_view_if_needed()
+        tz_item.click()
+
+
+def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
+    """Execute the full YouTube Studio upload flow for a single video."""
+    studio_url = f"https://studio.youtube.com/channel/{cfg.channel_id}"
+    page.goto(studio_url, wait_until="domcontentloaded")
+
+    # 1. Open Upload dialog via Create -> Upload videos
+    create_btn = page.locator('button[aria-label="Create"]').first
+    create_btn.wait_for(state="visible")
+    create_btn.click()
+
+    upload_item = page.locator('tp-yt-paper-item[test-id="UPLOAD_VIDEOS"], [role="menuitem"]').first
+    upload_item.wait_for(state="visible")
+    upload_item.click()
+
+    dialog = page.locator("ytcp-uploads-dialog")
+    dialog.wait_for(state="visible")
+
+    # 2. Upload file
+    file_input = dialog.locator('input[type="file"][name="Filedata"]').first
+    file_input.set_input_files(str(Path(cfg.video_path).expanduser().resolve()))
+
+    # Wait for Details editor to load
+    dialog.locator("#title-textarea #textbox").wait_for(state="visible", timeout=60000)
+
+    # 3. Read generated video link & filename
+    video_link = dialog.locator("ytcp-video-info a#video-link").first.get_attribute("href") or ""
+    original_filename = dialog.locator("ytcp-video-info #original-filename").first.inner_text().strip()
+
+    # 4. Basic details
+    _fill_contenteditable(dialog, "#title-textarea #textbox", cfg.title)
+    _fill_contenteditable(dialog, "#description-textarea #textbox", cfg.description)
+
+    if cfg.thumbnail_path:
+        thumb_input = dialog.locator("ytcp-video-thumbnail-editor input[type='file']").first
+        if thumb_input.count() > 0:
+            thumb_input.set_input_files(str(Path(cfg.thumbnail_path).expanduser().resolve()))
+
+    _select_playlists(page, dialog, cfg.playlists)
+
+    kids_name = "VIDEO_MADE_FOR_KIDS_MFK" if cfg.made_for_kids else "VIDEO_MADE_FOR_KIDS_NOT_MFK"
+    _click_radio(dialog, f'ytkc-made-for-kids-select tp-yt-paper-radio-button[name="{kids_name}"]')
+
+    if cfg.age_restricted is not None:
+        dialog.locator("ytcp-video-metadata-editor-basics button:has(#age-restriction-label)").first.click()
+        age_name = "VIDEO_AGE_RESTRICTION_SELF" if cfg.age_restricted else "VIDEO_AGE_RESTRICTION_NONE"
+        _click_radio(dialog, f'ytcp-age-restriction-select tp-yt-paper-radio-button[name="{age_name}"]')
+
+    # 5. SHOW MORE
+    _configure_advanced_section(page, dialog, cfg)
+
+    # 6. Next -> Video elements -> Checks -> Visibility
+    next_btn = dialog.locator("#next-button button").first
+    for _ in range(3):
+        next_btn.click()
+
+    dialog.locator('tp-yt-paper-radio-button#private-radio-button[name="PRIVATE"]').wait_for(state="visible")
+
+    # 7. Visibility / Schedule & Save
+    _configure_visibility(page, dialog, cfg)
+    if not cfg.dry_run:
+        dialog.locator("#done-button button").first.click()
+
+        # Handle direct close or optional post-save share/processing dialog
+        dialog.wait_for(state="hidden", timeout=60000)
+        share_close = page.locator("ytcp-video-share-dialog #close-button button").first
+        if share_close.is_visible():
+            share_close.click()
+
+    return UploadResult(
+        video_link=video_link,
+        original_filename=original_filename,
+        visibility=cfg.visibility.upper(),
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Upload a video to YouTube Studio.")
+    parser.add_argument("--config", required=True, help="Path to JSON UploadConfig file.")
+    parser.add_argument("--user-data-dir", default="./chrome_profile", help="Playwright persistent profile directory.")
+    parser.add_argument("--cdp-url", default=None, help="Optional Chrome DevTools CDP URL (e.g. http://localhost:9222).")
+    parser.add_argument("--headless", action="store_true", help="Run browser in headless mode.")
+    args = parser.parse_args()
+
+    raw = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    cfg = UploadConfig(**raw)
+
+    with sync_playwright() as p:
+        if args.cdp_url:
+            browser = p.chromium.connect_over_cdp(args.cdp_url, no_defaults=True)
+            context = browser.contexts[0]
+            page = context.new_page()
+            result = upload_youtube_video(page, cfg)
+        else:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=args.user_data_dir,
+                headless=args.headless,
+                channel="chrome",
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            result = upload_youtube_video(page, cfg)
+            context.close()
+
+    print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

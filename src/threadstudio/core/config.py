@@ -22,6 +22,9 @@ class AppSettings:
     vieneu_clone_ref_audio: str = ""
     vieneu_clone_ref_text: str = ""
     capcut_device_json: str = ""
+    browser_provider: str = "camoufox"
+    donut_api_host: str = "http://127.0.0.1:10108"
+    donut_api_key: str = ""
 
     # Concurrency limits for Stage-Pipelined Batch Orchestrator
     max_scrape_workers: int = 2
@@ -69,6 +72,9 @@ class AppSettings:
             "vieneu_clone_ref_audio": self.vieneu_clone_ref_audio,
             "vieneu_clone_ref_text": self.vieneu_clone_ref_text,
             "capcut_device_json": self.capcut_device_json,
+            "browser_provider": self.browser_provider,
+            "donut_api_host": self.donut_api_host,
+            "donut_api_key": self.donut_api_key,
             "max_scrape_workers": self.max_scrape_workers,
             "max_ai_workers": self.max_ai_workers,
             "max_tts_workers": self.max_tts_workers,
@@ -131,6 +137,9 @@ class AppSettings:
             vieneu_clone_ref_audio=raw.get("vieneu_clone_ref_audio", ""),
             vieneu_clone_ref_text=raw.get("vieneu_clone_ref_text", ""),
             capcut_device_json=raw.get("capcut_device_json", ""),
+            browser_provider=raw.get("browser_provider", "camoufox"),
+            donut_api_host=raw.get("donut_api_host", "http://127.0.0.1:10108"),
+            donut_api_key=raw.get("donut_api_key", ""),
             max_scrape_workers=int(raw.get("max_scrape_workers", 2)),
             max_ai_workers=int(raw.get("max_ai_workers", 4)),
             max_tts_workers=int(raw.get("max_tts_workers", 4)),

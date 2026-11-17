@@ -73,6 +73,7 @@ from ..core.pipeline import BatchPipelineManager
 from ..render.ffmpeg_compositor import nvenc_available
 from ..scrapers.threads_scraper import open_threads_login_session, sample_video1_script
 from ..tts.router import TTSRouter, VoiceOption
+from .accounts_page import AccountsPage
 from .widgets.stage_canvas import InteractiveStageCanvas
 
 Signal = getattr(QtCore, "pyqtSignal", None) or getattr(QtCore, "Signal")
@@ -148,15 +149,18 @@ class ThreadsStudioWindow(FluentWindow):
         self._sidebar.add_section("Cấu Hình Studio")
         self._nav_voices = self._sidebar.add_item("Giọng Đọc AI", key="voices", icon="volume")
         self._nav_media = self._sidebar.add_item("Nguồn Video · Nhạc", key="media", icon="folder")
+        self._nav_accounts = self._sidebar.add_item("Tài Khoản · Kênh", key="accounts", icon="users")
         self._nav_settings = self._sidebar.add_item("Cài Đặt · Đa Luồng", key="settings", icon="settings")
         ws_row.addWidget(self._sidebar)
 
         self._pages = QStackedWidget()
-        self._page_keys = ["queue", "inspector", "voices", "media", "settings"]
+        self._page_keys = ["queue", "inspector", "voices", "media", "accounts", "settings"]
+        self._accounts_page = AccountsPage(self.settings, self._ui_pool)
         self._pages.addWidget(self._build_queue_page())
         self._pages.addWidget(self._build_inspector_page())
         self._pages.addWidget(self._build_voices_page())
         self._pages.addWidget(self._build_media_page())
+        self._pages.addWidget(self._accounts_page)
         self._pages.addWidget(self._build_settings_page())
 
         self._center_stage_splitter = Splitter(
@@ -693,6 +697,23 @@ class ThreadsStudioWindow(FluentWindow):
         auth_panel.add(FormField("CapCut Device Config (Tuỳ chọn)", self._capcut_dev_picker))
         col.addWidget(auth_panel)
 
+        # Donut Browser Local API Panel
+        donut_panel = Panel(title="Donut Browser Local API (Quản Lý Profile & Đăng Bài)", padding=4)
+        donut_row = Stack(direction="horizontal", spacing=3)
+        self._donut_host_input = Input(
+            text=self.settings.donut_api_host,
+            placeholder="http://127.0.0.1:10108",
+        )
+        self._donut_key_input = PasswordInput(
+            text=self.settings.donut_api_key,
+            placeholder="Bearer Token từ Donut Browser -> Integrations -> Local API",
+            clearable=True,
+        )
+        donut_row.add(FormField("Donut API Host", self._donut_host_input), 1)
+        donut_row.add(FormField("Donut API Key", self._donut_key_input), 2)
+        donut_panel.add(donut_row)
+        col.addWidget(donut_panel)
+
         # Concurrency & Hardware Acceleration Panel
         perf_panel = Panel(title="Cấu Hình Đa Luồng & Tăng Tốc Phần Cứng GPU", padding=4)
         workers_row = Stack(direction="horizontal", spacing=3)
@@ -929,6 +950,8 @@ class ThreadsStudioWindow(FluentWindow):
     def _on_nav_changed(self, key: str) -> None:
         if key in self._page_keys:
             self._pages.setCurrentIndex(self._page_keys.index(key))
+            if key == "accounts":
+                self._accounts_page.refresh_profiles()
 
     def _on_theme_toggled(self, is_dark: bool) -> None:
         target = "dark" if is_dark else "light"
@@ -955,6 +978,8 @@ class ThreadsStudioWindow(FluentWindow):
         self.settings.media.sfx_volume_pct = int(self._spin_sfx.value())
 
         self.settings.gemini_api_key = self._gemini_key_input.text().strip()
+        self.settings.donut_api_host = self._donut_host_input.text().strip() or "http://127.0.0.1:10108"
+        self.settings.donut_api_key = self._donut_key_input.text().strip()
         self.settings.capcut_device_json = self._capcut_dev_picker.path()
         self.settings.vieneu_clone_ref_audio = self._clone_audio_picker.path()
         self.settings.vieneu_clone_ref_text = self._clone_ref_text.text().strip()
@@ -1449,3 +1474,10 @@ class ThreadsStudioWindow(FluentWindow):
             os.startfile(str(out))  # noqa: S606
         else:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(out)))
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        try:
+            self._accounts_page.shutdown()
+        except Exception:
+            pass
+        super().closeEvent(event)

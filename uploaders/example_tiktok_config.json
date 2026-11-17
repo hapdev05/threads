@@ -1,0 +1,23 @@
+{
+  "video_path": "./sample_video.mp4",
+  "discard_existing_draft": true,
+  "turn_on_auto_content_check": true,
+  "description": "Demo TikTok upload #automation #tiktokstudio",
+  "cover_path": null,
+  "location": null,
+  "schedule": false,
+  "schedule_date": null,
+  "schedule_time": null,
+  "visibility": "ONLY_YOU",
+  "high_quality_upload": null,
+  "allow_comment": true,
+  "allow_reuse": true,
+  "disclose_content": false,
+  "disclose_your_brand": false,
+  "disclose_branded_content": false,
+  "ai_generated": false,
+  "audience_control": false,
+  "music_copyright_check": true,
+  "content_check_lite": true,
+  "dry_run": true
+}

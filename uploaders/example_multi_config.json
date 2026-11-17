@@ -1,0 +1,13 @@
+{
+  "video_path": "./sample_video.mp4",
+  "title": "Video Title Demo",
+  "description": "Full description for YouTube viewers.",
+  "thumbnail_path": "./sample_cover.jpg",
+  "keywords": ["automation", "youtube", "tiktok"],
+  "publish_at": null,
+  "targets": ["youtube", "tiktok"],
+  "youtube_channel_id": "UCcsIJZX8rKdQNdU1mm6NN9Q",
+  "youtube_overrides": {},
+  "tiktok_overrides": {},
+  "dry_run": true
+}

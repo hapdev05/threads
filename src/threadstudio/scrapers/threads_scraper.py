@@ -29,99 +29,103 @@ def is_spam_comment(text: str) -> bool:
     return False
 
 
-def open_threads_login_session(profile_dir: Path) -> None:
-    """Launch a visible Chromium window with persistent profile so user can log into Threads."""
-    from playwright.sync_api import sync_playwright
+def _ensure_threads_profile():
+    """Return (CamoufoxProvider, BrowserProfile) for the dedicated 'threads' profile."""
+    from ..services.browser_provider import get_provider, register_provider
+    from ..services.camoufox_provider import CamoufoxProvider
 
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            headless=False,
-            viewport={"width": 1100, "height": 820},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+    prov = get_provider("camoufox")
+    if not isinstance(prov, CamoufoxProvider):
+        prov = CamoufoxProvider()
+        register_provider(prov)
+
+    for prof in prov.list_profiles():
+        if prof.name.strip().lower() == "threads":
+            return prov, prof
+
+    prof = prov.create_profile("threads", os_name="macos")
+    return prov, prof
+
+
+def open_threads_login_session(profile_dir: Path | None = None) -> None:
+    """Launch Camoufox 'threads' profile visibly so the user can log into Threads."""
+    del profile_dir  # Managed via CamoufoxProvider profile 'threads'
+    prov, prof = _ensure_threads_profile()
+
+    def _login_task(ctx) -> None:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto("https://www.threads.com/login", wait_until="domcontentloaded")
-        # Wait until the user closes the browser window after signing in
         try:
             page.wait_for_event("close", timeout=600_000)
         except Exception:
             pass
-        finally:
-            try:
-                ctx.close()
-            except Exception:
-                pass
+
+    try:
+        prov.run_in_session(prof.id, _login_task, auto_start=True, headless=False)
+    finally:
+        try:
+            prov.kill_profile(prof.id)
+        except Exception:
+            pass
 
 
 def scrape_threads_url(
     url: str,
     *,
-    profile_dir: Path,
+    profile_dir: Path | None = None,
     media_cache_dir: Path,
     comment_mode: str = CommentMode.TOP_LIKES_WITH_AUTHOR.value,
     max_comments: int = 6,
 ) -> tuple[str, list[SegmentItem]]:
-    """Scrape a Threads post URL and return (title_slug, ordered SegmentItems)."""
-    from playwright.sync_api import sync_playwright
-
+    """Scrape a Threads post URL via Camoufox 'threads' profile and return (slug, SegmentItems)."""
+    del profile_dir  # Managed via CamoufoxProvider profile 'threads'
     media_cache_dir.mkdir(parents=True, exist_ok=True)
-    captured_payloads: list[Any] = []
+    prov, prof = _ensure_threads_profile()
 
-    with sync_playwright() as p:
-        use_persistent = (profile_dir / "Default").exists() or any(profile_dir.glob("*Cookie*"))
-        if use_persistent:
-            ctx = p.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                headless=True,
-                viewport={"width": 1280, "height": 1600},
-                args=["--disable-blink-features=AutomationControlled"],
+    def _scrape_task(ctx) -> tuple[list[Any], list[dict[str, Any]]]:
+        captured: list[Any] = []
+        page = ctx.new_page()
+        try:
+            def _on_response(resp) -> None:
+                if "graphql" in resp.url or "api/v1" in resp.url:
+                    try:
+                        captured.append(resp.json())
+                    except Exception:
+                        pass
+
+            page.on("response", _on_response)
+            page.goto(url.strip(), wait_until="domcontentloaded", timeout=45_000)
+            page.wait_for_timeout(2500)
+
+            for _ in range(3):
+                page.mouse.wheel(0, 1800)
+                page.wait_for_timeout(900)
+
+            scripts_json = page.evaluate(
+                """() => Array.from(document.querySelectorAll('script[type="application/json"]'))
+                            .map(s => s.textContent).filter(Boolean)"""
             )
-        else:
-            browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
-            ctx = browser.new_context(
-                viewport={"width": 1280, "height": 1600},
-                locale="vi-VN",
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                ),
-            )
+            for raw_s in scripts_json:
+                if "thread_items" in raw_s or "text_post_app_info" in raw_s:
+                    try:
+                        captured.append(json.loads(raw_s))
+                    except Exception:
+                        pass
 
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            dom_fallback = _extract_dom_fallback(page)
+            return captured, dom_fallback
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
 
-        def _on_response(resp) -> None:
-            if "graphql" in resp.url or "api/v1" in resp.url:
-                try:
-                    data = resp.json()
-                    captured_payloads.append(data)
-                except Exception:
-                    pass
-
-        page.on("response", _on_response)
-        page.goto(url.strip(), wait_until="domcontentloaded", timeout=45_000)
-        page.wait_for_timeout(2500)
-
-        # Scroll 3 times to load additional comment threads
-        for _ in range(3):
-            page.mouse.wheel(0, 1800)
-            page.wait_for_timeout(900)
-
-        # Extract embedded Relay/SJS JSON scripts from HTML
-        scripts_json = page.evaluate(
-            """() => Array.from(document.querySelectorAll('script[type="application/json"]'))
-                        .map(s => s.textContent).filter(Boolean)"""
-        )
-        for raw_s in scripts_json:
-            if "thread_items" in raw_s or "text_post_app_info" in raw_s:
-                try:
-                    captured_payloads.append(json.loads(raw_s))
-                except Exception:
-                    pass
-
-        dom_fallback = _extract_dom_fallback(page)
-        ctx.close()
+    captured_payloads, dom_fallback = prov.run_in_session(
+        prof.id,
+        _scrape_task,
+        auto_start=True,
+        headless=True,
+    )
 
     posts = _collect_post_objects(captured_payloads)
     if not posts and dom_fallback:
