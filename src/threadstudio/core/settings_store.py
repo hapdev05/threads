@@ -64,3 +64,24 @@ class SettingsStore:
         portable = {k: data[k] for k in sorted(PORTABLE)}
         portable["media"] = {k: data["media"][k] for k in sorted(MIX)}
         write_settings(target, {"version": 1, "preferences": portable})
+
+    def import_file(self, source: Path) -> None:
+        """Merge validated preferences, retaining local-only settings."""
+        data = _read(source)
+        values = data.get("preferences")
+        if data.get("version") != 1 or not isinstance(values, dict) or not values:
+            raise ValueError("Expected a version 1 preferences file")
+        if values.keys() - PORTABLE - {"media"}:
+            raise ValueError("Unsupported preference")
+        mix = values.get("media", {})
+        if not isinstance(mix, dict) or mix.keys() - MIX:
+            raise ValueError("Unsupported media preference")
+        existing = self.path.exists()
+        current = self.read() if existing else AppSettings.defaults()
+        merged = current.to_dict()
+        merged.update({k: v for k, v in values.items() if k in PORTABLE})
+        merged["media"].update(mix)
+        updated = AppSettings.from_dict(merged, strict=True)
+        if existing:
+            self.backup()
+        updated.save(self.path)
