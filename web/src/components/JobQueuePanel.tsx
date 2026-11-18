@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -47,6 +47,31 @@ const JOB_STATUS_LABELS: Record<PublishJob["status"], string> = {
   partial: "Xong một phần",
   failed: "Thất bại",
 };
+
+function parseQueueTimestamp(raw?: string | null): number {
+  if (!raw) return 0;
+  const normalized = raw.trim().replace(" ", "T");
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function getGenJobLatestMs(g: GenerationJob): number {
+  const baseMs = parseQueueTimestamp(g.created_at);
+  const dateMatch = /^(\d{4}-\d{2}-\d{2})/.exec((g.created_at || "").trim());
+  const logs = g.logs ?? [];
+  if (dateMatch && logs.length > 0) {
+    const timeMatch = /^\[(\d{2}:\d{2}:\d{2})\]/.exec(logs[logs.length - 1]);
+    if (timeMatch) {
+      const logMs = parseQueueTimestamp(`${dateMatch[1]}T${timeMatch[1]}`);
+      if (logMs > baseMs) return logMs;
+    }
+  }
+  return baseMs;
+}
+
+type UnifiedQueueItem =
+  | { kind: "gen"; sortMs: number; seq: number; gen: GenerationJob }
+  | { kind: "pub"; sortMs: number; seq: number; pub: PublishJob };
 
 export function JobQueuePanel({
   jobs,
@@ -98,6 +123,37 @@ export function JobQueuePanel({
 
   const totalCount = jobs.length + genJobs.length;
 
+  const unifiedQueueItems = useMemo<UnifiedQueueItem[]>(() => {
+    const merged: UnifiedQueueItem[] = [];
+    let seq = 0;
+    for (const g of genJobs) {
+      merged.push({
+        kind: "gen",
+        sortMs: getGenJobLatestMs(g),
+        seq: seq++,
+        gen: g,
+      });
+    }
+    for (const j of jobs) {
+      const latestMs = Math.max(
+        parseQueueTimestamp(j.created_at),
+        parseQueueTimestamp(j.started_at),
+        parseQueueTimestamp(j.finished_at)
+      );
+      merged.push({
+        kind: "pub",
+        sortMs: latestMs,
+        seq: seq++,
+        pub: j,
+      });
+    }
+    merged.sort((a, b) => {
+      if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
+      return a.seq - b.seq;
+    });
+    return merged;
+  }, [genJobs, jobs]);
+
   const toggleLogs = (jobId: string) => {
     setExpandedLogs((prev) => ({ ...prev, [jobId]: !prev[jobId] }));
   };
@@ -114,13 +170,19 @@ export function JobQueuePanel({
 
   const renderStatusIcon = (status: string) => {
     if (status === "running" || activeGenStages.has(status)) {
-      return <Loader2 size={13} className="spin" />;
+      return <Loader2 size={13} className="spin" aria-hidden="true" />;
     }
-    if (status === "paused") return <Pause size={13} />;
-    if (status === "queued" || status === "awaiting_review") return <Clock size={13} />;
-    if (status === "completed" || status === "success") return <CheckCircle2 size={13} />;
-    if (status === "quota_exceeded") return <AlertTriangle size={13} />;
-    return <AlertCircle size={13} />;
+    if (status === "paused") return <Pause size={13} aria-hidden="true" />;
+    if (status === "queued" || status === "awaiting_review") {
+      return <Clock size={13} aria-hidden="true" />;
+    }
+    if (status === "completed" || status === "success") {
+      return <CheckCircle2 size={13} aria-hidden="true" />;
+    }
+    if (status === "quota_exceeded" || status === "warning") {
+      return <AlertTriangle size={13} aria-hidden="true" />;
+    }
+    return <AlertCircle size={13} aria-hidden="true" />;
   };
 
   const genBadgeClass = (stage: GenerationJob["stage"]) => {
@@ -205,49 +267,50 @@ export function JobQueuePanel({
         </div>
       ) : (
         <div className="job-list">
-          {/* Video Generation Jobs */}
-          {genJobs.map((g) => {
-            const isActive = g.stage === "queued" || activeGenStages.has(g.stage);
-            const isReview = g.stage === "awaiting_review";
-            const isPaused = g.stage === "paused";
-            const isFailed = g.stage === "failed";
-            const isCancelled = g.stage === "cancelled";
-            const isCompleted = g.stage === "completed";
-            const logKey = `gen-${g.job_id}`;
-            const genLogs = g.logs ?? [];
-            const showGenLogs = expandedLogs[logKey] ?? false;
-            const steps = g.steps ?? [];
+          {unifiedQueueItems.map((entry) => {
+            if (entry.kind === "gen") {
+              const g = entry.gen;
+              const isActive = g.stage === "queued" || activeGenStages.has(g.stage);
+              const isReview = g.stage === "awaiting_review";
+              const isPaused = g.stage === "paused";
+              const isFailed = g.stage === "failed";
+              const isCancelled = g.stage === "cancelled";
+              const isCompleted = g.stage === "completed";
+              const logKey = `gen-${g.job_id}`;
+              const genLogs = g.logs ?? [];
+              const showGenLogs = expandedLogs[logKey] ?? false;
+              const steps = g.steps ?? [];
 
-            return (
-              <div
-                key={`gen-${g.job_id}`}
-                className={`job-card ${isActive || isReview ? "active" : ""} ${isPaused ? "paused" : ""}`}
-              >
-                <div className="job-top">
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        fontWeight: 700,
-                        fontSize: 13.5,
-                      }}
-                    >
-                      <Film size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {g.title_slug || g.job_id}
-                      </span>
+              return (
+                <div
+                  key={`gen-${g.job_id}`}
+                  className={`job-card ${isActive || isReview ? "active" : ""} ${isPaused ? "paused" : ""}`}
+                >
+                  <div className="job-top">
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontWeight: 700,
+                          fontSize: 13.5,
+                        }}
+                      >
+                        <Film size={14} aria-hidden="true" style={{ color: "var(--accent)", flexShrink: 0 }} />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {g.title_slug || g.job_id}
+                        </span>
+                      </div>
+                      <div className="dim" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {g.source_url ? `${g.source_url} · ${g.created_at}` : g.created_at}
+                      </div>
                     </div>
-                    <div className="dim" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {g.source_url || g.created_at}
-                    </div>
+                    <span className={`status-badge ${genBadgeClass(g.stage)}`}>
+                      {renderStatusIcon(g.stage)}
+                      {g.stage_label}
+                    </span>
                   </div>
-                  <span className={`status-badge ${genBadgeClass(g.stage)}`}>
-                    {renderStatusIcon(g.stage)}
-                    {g.stage_label}
-                  </span>
-                </div>
 
                 <div>
                   <div
@@ -452,28 +515,50 @@ export function JobQueuePanel({
                   <div className="log-box">{genLogs.join("\n")}</div>
                 )}
               </div>
-            );
-          })}
+              );
+            }
 
-          {/* Publish Jobs */}
-          {jobs.map((job) => {
+            const job = entry.pub;
             const isRunningOrQueued = job.status === "running" || job.status === "queued";
             const techErrors = job.channels.filter((c) => c.status === "error");
             const quotaChannels = job.channels.filter((c) => c.status === "quota_exceeded");
+            const totalWarnings = job.channels.reduce(
+              (sum, c) => sum + (c.warnings?.length ?? 0),
+              0
+            );
             const allFailedAreQuota =
               !isRunningOrQueued && techErrors.length === 0 && quotaChannels.length > 0;
+            const completedWithWarnings =
+              !isRunningOrQueued && job.status === "completed" && totalWarnings > 0;
             const showLogs = expandedLogs[job.id] ?? isRunningOrQueued;
 
-            const topBadgeClass = allFailedAreQuota ? "status-quota" : `status-${job.status}`;
-            const topBadgeIcon = allFailedAreQuota ? "quota_exceeded" : job.status;
+            const topBadgeClass = allFailedAreQuota
+              ? "status-quota"
+              : completedWithWarnings
+                ? "status-warning"
+                : `status-${job.status}`;
+            const topBadgeIcon = allFailedAreQuota
+              ? "quota_exceeded"
+              : completedWithWarnings
+                ? "warning"
+                : job.status;
             const topBadgeText = allFailedAreQuota
               ? job.status === "partial"
                 ? "Xong một phần · Đã hết lượt upload"
                 : "Đã hết lượt upload"
-              : JOB_STATUS_LABELS[job.status];
+              : completedWithWarnings
+                ? `Hoàn tất · ${totalWarnings} cảnh báo`
+                : job.status === "partial" && totalWarnings > 0
+                  ? `Xong một phần · ${totalWarnings} cảnh báo`
+                  : JOB_STATUS_LABELS[job.status];
 
             return (
-              <div key={job.id} className={`job-card ${isRunningOrQueued ? "active" : ""}`}>
+              <div
+                key={`pub-${job.id}`}
+                className={`job-card ${isRunningOrQueued ? "active" : ""} ${
+                  completedWithWarnings ? "has-warning" : ""
+                }`}
+              >
                 <div className="job-top">
                   <div style={{ minWidth: 0 }}>
                     <div
@@ -485,7 +570,7 @@ export function JobQueuePanel({
                         fontSize: 13.5,
                       }}
                     >
-                      <Send size={13} style={{ color: "var(--success)", flexShrink: 0 }} />
+                      <Send size={13} aria-hidden="true" style={{ color: "var(--success)", flexShrink: 0 }} />
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {job.title}
                       </span>
@@ -502,51 +587,90 @@ export function JobQueuePanel({
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {job.channels.map((ch) => (
-                    <div key={ch.uid} className="job-channel-row">
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span style={{ fontWeight: 600 }}>{ch.display_name}</span>
-                          <span className="dim">({ch.platform_label})</span>
-                        </div>
-                        <div className="dim">{ch.detail}</div>
-                      </div>
+                  {job.channels.map((ch) => {
+                    const chWarnings = ch.warnings ?? [];
+                    const hasChWarning = chWarnings.length > 0;
 
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                        {ch.video_link && (
-                          <>
-                            <a
-                              href={ch.video_link}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="link-btn"
-                            >
-                              Xem video
-                              <ExternalLink size={12} />
-                            </a>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              title="Copy link"
-                              onClick={() => void copyLink(ch.video_link)}
-                            >
-                              {copiedLink === ch.video_link ? <Check size={12} /> : <Copy size={12} />}
-                            </button>
-                          </>
-                        )}
-                        {ch.status === "quota_exceeded" ? (
-                          <span className="status-badge status-quota">
-                            <AlertTriangle size={13} />
-                            Đã hết lượt upload
-                          </span>
-                        ) : (
-                          <span className={`status-badge status-${ch.status}`}>
-                            {renderStatusIcon(ch.status)}
-                          </span>
+                    return (
+                      <div
+                        key={ch.uid}
+                        className={`job-channel-row ${hasChWarning ? "has-warning" : ""}`}
+                      >
+                        <div className="job-channel-main">
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span style={{ fontWeight: 600 }}>{ch.display_name}</span>
+                              <span className="dim">({ch.platform_label})</span>
+                            </div>
+                            <div className="dim">{ch.detail}</div>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            {ch.video_link && (
+                              <>
+                                <a
+                                  href={ch.video_link}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="link-btn"
+                                >
+                                  Xem video
+                                  <ExternalLink size={12} aria-hidden="true" />
+                                </a>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  aria-label={`Sao chép link video trên ${ch.display_name}`}
+                                  onClick={() => void copyLink(ch.video_link)}
+                                >
+                                  {copiedLink === ch.video_link ? (
+                                    <Check size={12} aria-hidden="true" />
+                                  ) : (
+                                    <Copy size={12} aria-hidden="true" />
+                                  )}
+                                </button>
+                              </>
+                            )}
+                            {ch.status === "quota_exceeded" ? (
+                              <span className="status-badge status-quota">
+                                <AlertTriangle size={13} aria-hidden="true" />
+                                Đã hết lượt upload
+                              </span>
+                            ) : ch.status === "success" && hasChWarning ? (
+                              <span className="status-badge status-warning">
+                                <AlertTriangle size={13} aria-hidden="true" />
+                                {chWarnings.length === 1
+                                  ? chWarnings[0].badge
+                                  : `${chWarnings.length} cảnh báo`}
+                              </span>
+                            ) : (
+                              <span className={`status-badge status-${ch.status}`}>
+                                {renderStatusIcon(ch.status)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {hasChWarning && (
+                          <div className="job-warning-list">
+                            {chWarnings.map((w, idx) => (
+                              <div key={`${w.code}-${idx}`} className="job-warning-item">
+                                <AlertTriangle
+                                  size={12}
+                                  aria-hidden="true"
+                                  style={{ flexShrink: 0, marginTop: 2 }}
+                                />
+                                <span>
+                                  {chWarnings.length > 1 && <strong>{w.badge}: </strong>}
+                                  {w.message}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>

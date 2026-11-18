@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Clapperboard, Film, Moon, Send, Sun, Users, X } from "lucide-react";
 import {
   approveGenerateJob,
@@ -85,17 +85,33 @@ export function App() {
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
-  const [quotaToasts, setQuotaToasts] = useState<{ id: string; message: string }[]>([]);
+  const [quotaToasts, setQuotaToasts] = useState<
+    { id: string; message: string; createdAt: number }[]
+  >([]);
+  const [toastFocused, setToastFocused] = useState(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const reviewingRef = useRef<GenerationJob | null>(null);
+  reviewingRef.current = reviewingJob;
 
   const pushQuotaToast = useCallback((id: string, message: string) => {
+    setLiveAnnouncement(message);
+    if (reviewingRef.current) {
+      return;
+    }
     setQuotaToasts((prev) => {
       if (prev.some((t) => t.id === id)) return prev;
-      return [...prev, { id, message }];
+      return [...prev, { id, message, createdAt: Date.now() }];
     });
-    setTimeout(() => {
-      setQuotaToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 8000);
   }, []);
+
+  useEffect(() => {
+    if (quotaToasts.length === 0 || toastFocused) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setQuotaToasts((prev) => prev.filter((t) => now - t.createdAt < 8500));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [quotaToasts.length, toastFocused]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -234,6 +250,16 @@ export function App() {
           if (quotaHit.length > 0) {
             const names = quotaHit.map((c) => `${c.display_name} (${c.platform_label})`).join(", ");
             pushQuotaToast(`${job.id}-quota`, `Đã hết lượt upload: ${names}`);
+          }
+          for (const ch of job.channels) {
+            const chWarnings = ch.warnings ?? [];
+            if (chWarnings.length > 0) {
+              const summary = chWarnings.map((w) => w.message || w.badge).join(" · ");
+              pushQuotaToast(
+                `${job.id}-warn-${ch.uid}`,
+                `${ch.display_name} (${ch.platform_label}): ${summary}`
+              );
+            }
           }
         }
         return prev.map((j) => (j.id === job.id ? job : j));
@@ -642,19 +668,34 @@ export function App() {
         )}
       </main>
 
-      {quotaToasts.length > 0 && (
-        <div className="toast-stack" role="status" aria-live="polite">
+      <p className="sr-only">Thông báo trạng thái hệ thống</p>
+      <div className="sr-only" aria-live="polite">
+        {liveAnnouncement}
+      </div>
+
+      {quotaToasts.length > 0 && !reviewingJob && (
+        <div
+          className="toast-stack"
+          role="region"
+          aria-label="Thông báo hệ thống"
+          onFocusCapture={() => setToastFocused(true)}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setToastFocused(false);
+            }
+          }}
+        >
           {quotaToasts.map((t) => (
             <div key={t.id} className="toast-warning">
-              <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+              <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span style={{ flex: 1 }}>{t.message}</span>
               <button
                 type="button"
                 className="toast-close"
-                aria-label="Đóng thông báo"
+                aria-label={`Đóng thông báo: ${t.message}`}
                 onClick={() => setQuotaToasts((prev) => prev.filter((item) => item.id !== t.id))}
               >
-                <X size={14} />
+                <X size={14} aria-hidden="true" />
               </button>
             </div>
           ))}

@@ -50,6 +50,32 @@ def _is_channel_quota_exhausted(ch: SocialChannel) -> tuple[bool, str]:
     return False, ""
 
 
+def _extract_channel_warnings(ch: SocialChannel) -> list[dict[str, str]]:
+    """Return normalized persistent channel-scoped warnings stored in `ch.extra['warnings']`."""
+    raw = (ch.extra or {}).get("warnings")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "").strip()
+        badge = str(item.get("badge") or "").strip()
+        message = str(item.get("message") or "").strip()
+        if not code or not (badge or message):
+            continue
+        out.append(
+            {
+                "code": code,
+                "badge": badge or "Cảnh báo",
+                "message": message,
+                "scope": "channel",
+                "updated_at": str(item.get("updated_at") or ""),
+            }
+        )
+    return out
+
+
 class _LiveChannelStore:
     """Thread-safe wrapper around ChannelStore that auto-reloads when channels.json changes."""
 
@@ -97,15 +123,18 @@ class _LiveChannelStore:
             return saved
 
     def upsert_scanned(self, channels: list[SocialChannel]) -> int:
-        """Upsert scanned channels while preserving active 24h quota_exhausted_at markers."""
+        """Upsert scanned channels while preserving active 24h quota_exhausted_at and channel warnings."""
         if not channels:
             return 0
         with self._lock:
             self._reload_if_needed_locked()
             for ch in channels:
                 existing = self._store._channels.get(ch.uid)
-                if existing is not None and "quota_exhausted_at" in existing.extra and "quota_exhausted_at" not in ch.extra:
-                    ch.extra["quota_exhausted_at"] = existing.extra["quota_exhausted_at"]
+                if existing is not None:
+                    if "quota_exhausted_at" in existing.extra and "quota_exhausted_at" not in ch.extra:
+                        ch.extra["quota_exhausted_at"] = existing.extra["quota_exhausted_at"]
+                    if "warnings" in existing.extra and "warnings" not in ch.extra:
+                        ch.extra["warnings"] = list(existing.extra["warnings"])
             count = self._store.upsert_many(channels)
             self._last_mtime = self._read_mtime()
             return count
@@ -165,6 +194,79 @@ class _LiveChannelStore:
                 self._store.save()
                 self._last_mtime = self._read_mtime()
             return ch
+
+    def clear_warning(self, uid: str, code: str | None = None) -> SocialChannel | None:
+        """Manually dismiss a specific persistent warning code (or all warnings when `code` is empty)."""
+        clean_code = (code or "").strip()
+        with self._lock:
+            self._reload_if_needed_locked()
+            ch = self._store._channels.get(uid)
+            if ch is None:
+                return None
+            existing = _extract_channel_warnings(ch)
+            if not existing:
+                return ch
+            if clean_code:
+                remaining = [w for w in existing if w["code"] != clean_code]
+            else:
+                remaining = []
+            if len(remaining) != len(existing):
+                if remaining:
+                    ch.extra["warnings"] = remaining
+                else:
+                    ch.extra.pop("warnings", None)
+                self._store.save()
+                self._last_mtime = self._read_mtime()
+            return ch
+
+    def sync_channel_warnings(self, job_channels: list[dict]) -> bool:
+        """Persist `scope='channel'` warnings and auto-clear resolved `cleared_warning_codes`."""
+        if not job_channels:
+            return False
+        with self._lock:
+            self._reload_if_needed_locked()
+            by_uid = {c.uid: c for c in self._store.list_channels()}
+            changed = False
+            stamp = now_iso()
+            for c_dict in job_channels:
+                uid = str(c_dict.get("uid") or "").strip()
+                ch = by_uid.get(uid)
+                if ch is None:
+                    continue
+                current = {w["code"]: w for w in _extract_channel_warnings(ch)}
+                before_snapshot = json.dumps(current, sort_keys=True, ensure_ascii=False)
+
+                for cleared_code in (c_dict.get("cleared_warning_codes") or []):
+                    cc = str(cleared_code or "").strip()
+                    if cc and cc in current:
+                        current.pop(cc, None)
+
+                for raw_w in (c_dict.get("warnings") or []):
+                    if not isinstance(raw_w, dict) or str(raw_w.get("scope")) != "channel":
+                        continue
+                    w_code = str(raw_w.get("code") or "").strip()
+                    if not w_code:
+                        continue
+                    current[w_code] = {
+                        "code": w_code,
+                        "badge": str(raw_w.get("badge") or "Cảnh báo").strip(),
+                        "message": str(raw_w.get("message") or "").strip(),
+                        "scope": "channel",
+                        "updated_at": stamp,
+                    }
+
+                after_snapshot = json.dumps(current, sort_keys=True, ensure_ascii=False)
+                if after_snapshot != before_snapshot:
+                    if current:
+                        ch.extra["warnings"] = list(current.values())
+                    else:
+                        ch.extra.pop("warnings", None)
+                    changed = True
+
+            if changed:
+                self._store.save()
+                self._last_mtime = self._read_mtime()
+            return changed
 
     def sync_quota_state(self, quota_uids: list[str], success_uids: list[str]) -> bool:
         """Persist or clear 24h quota_exhausted_at timestamps on affected channels."""
@@ -245,6 +347,7 @@ def create_app(
         exhausted, exhausted_at = _is_channel_quota_exhausted(ch)
         d["quota_exhausted"] = exhausted
         d["quota_exhausted_at"] = exhausted_at
+        d["warnings"] = _extract_channel_warnings(ch)
         return d
 
     def _build_channels_payload() -> list[dict]:
@@ -269,7 +372,9 @@ def create_app(
         channels = job_dict.get("channels") or []
         quota_uids = [str(c.get("uid")) for c in channels if c.get("status") == "quota_exceeded" and c.get("uid")]
         success_uids = [str(c.get("uid")) for c in channels if c.get("status") == "success" and c.get("uid")]
-        if live_channels.sync_quota_state(quota_uids, success_uids):
+        quota_changed = live_channels.sync_quota_state(quota_uids, success_uids)
+        warn_changed = live_channels.sync_channel_warnings(channels)
+        if quota_changed or warn_changed:
             jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
 
         if job_dict.get("source_type") != "output":
@@ -944,6 +1049,19 @@ def create_app(
         jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
         return web.json_response({"ok": True, "channel": _serialize_channel(ch)})
 
+    async def handle_clear_channel_warning(request: web.Request) -> web.Response:
+        uid = request.match_info["uid"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        code = str(body.get("code", "")).strip() or request.query.get("code", "").strip() or None
+        ch = live_channels.clear_warning(uid, code=code)
+        if ch is None:
+            return web.json_response({"error": "Không tìm thấy kênh."}, status=404)
+        jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+        return web.json_response({"ok": True, "channel": _serialize_channel(ch)})
+
     async def handle_get_scan_state(_request: web.Request) -> web.Response:
         return web.json_response({"scan": acct_mgr.get_scan_state()})
 
@@ -1051,6 +1169,7 @@ def create_app(
     app.router.add_post("/api/channels/scan", handle_start_scan)
     app.router.add_post("/api/channels/bulk-delete", handle_bulk_delete_channels)
     app.router.add_post("/api/channels/{uid}/clear-quota", handle_clear_channel_quota)
+    app.router.add_post("/api/channels/{uid}/clear-warning", handle_clear_channel_warning)
     app.router.add_delete("/api/channels/{uid}", handle_delete_channel)
 
     app.router.add_get("/api/outputs", handle_outputs)

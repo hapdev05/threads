@@ -1361,10 +1361,16 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 150px;
 }
 
 .job-card.active {
   border-color: var(--accent);
+}
+
+.job-card.has-warning {
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 .job-top {
@@ -1402,7 +1408,8 @@ body {
 }
 
 .status-partial,
-.status-quota {
+.status-quota,
+.status-warning {
   background: var(--warning-soft);
   color: var(--warning);
 }
@@ -1415,14 +1422,43 @@ body {
 
 .job-channel-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 9px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
   border-radius: 8px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   font-size: 12.5px;
+}
+
+.job-channel-row.has-warning {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.job-channel-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.job-warning-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--warning-soft);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: var(--warning);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.job-warning-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
 }
 
 .link-btn {
@@ -1534,9 +1570,19 @@ body {
   background: transparent;
   color: inherit;
   cursor: pointer;
-  padding: 2px;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 4px;
+  border-radius: 6px;
   display: inline-flex;
-  opacity: 0.8;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.85;
+}
+
+.toast-close:focus-visible {
+  outline: 2px solid var(--warning);
+  outline-offset: 2px;
 }
 
 .toast-close:hover {
@@ -1929,15 +1975,23 @@ body {
 .quota-reset-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 3px;
   border: 1px solid var(--border-strong);
   background: var(--bg-elevated);
   color: var(--text-muted);
   border-radius: 5px;
-  padding: 1px 6px;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 2px 7px;
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.quota-reset-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .quota-reset-btn:hover {

@@ -38,6 +38,12 @@ Tài liệu này mô tả thiết kế kỹ thuật hoàn chỉnh cho **Threads 
      - **Ưu tiên 1 — Thẻ bình luận không vượt biên màn hình:** Giữ `(card_x_pct, card_y_pct)` làm tâm ưu tiên nhưng kẹp chặt trong lề an toàn (`left`, `right`, `top`, `bottom`). Khi gặp bài gốc có ảnh đính kèm hoặc bình luận dài chạm đỉnh màn hình, đỉnh thẻ khóa tại lề trên an toàn và phần thân mở rộng đẩy xuống dưới (nếu chiều cao tự nhiên vượt khung an toàn sẽ tự thu phóng tỷ lệ để không bao giờ tràn màn hình).
      - **Ưu tiên 2 — Tự động tinh chỉnh Video phụ theo va chạm (`sub_auto_adjust = true`, Kiểu 1):** Khi thẻ bình luận ngắn không chạm Video phụ, Video phụ giữ nguyên tọa độ `(sub_x_pct, sub_y_pct)` đã đặt. Chỉ khi đáy thẻ bình luận mở rộng đè xuống vùng Video phụ (`card_bottom + gap > desired_sub_top`), Video phụ tự động trượt xuống dính sát dưới đáy thẻ bình luận (kèm kẹp biên dưới để không lọt khỏi khung hình).
      - **Đồng bộ theo từng phân đoạn thời gian (`per-segment timeline`) trong FFmpeg:** `_build_compositor_filter_graph()` đọc kích thước thực tế từng file PNG thẻ đã vẽ (`00_root.png`, `01_cmt_01.png`...), giải tọa độ từng đoạn và sinh biểu thức thời gian `y='if(lt(t,...), ...)'` cho lớp overlay Video phụ để thành phẩm MP4 khớp 100% với Sân Khấu.
+8. **Hệ thống Cảnh Báo Đăng Bài Đa Năng (`Generic ChannelWarning[] Pipeline`):**
+   - Tách biệt hoàn toàn trạng thái **Thành công nhưng có cảnh báo (`status = "success"`, `warnings: ChannelWarning[]`)** khỏi trạng thái lỗi kỹ thuật (`error`) để giữ nguyên link video vừa đăng và tránh upload trùng khi bấm *Đăng lại kênh lỗi*.
+   - Mỗi phần tử `ChannelWarning` chuẩn hóa gồm `{ code, badge, message, scope: "job" | "channel" }`, cho phép một lần đăng chứa đồng thời nhiều cảnh báo và mở rộng thêm cảnh báo mới cho YouTube / TikTok / Facebook mà không cần sửa cấu trúc UI:
+     - **Trên Bảng Hàng Đợi (`JobQueuePanel.tsx`):** Tự đổi badge header thẻ Job sang màu vàng hổ phách (`⚠ Hoàn tất · N cảnh báo`), gắn pill `w.badge` và khung giải thích `w.message` nổi bật ngay dưới từng kênh bị ảnh hưởng.
+     - **Trên Vùng Thông Báo Nổi (`App.tsx` Toast Stack):** Đẩy thông báo vàng tức thì khi job hoàn tất kèm cơ chế tạm hoãn tự đóng khi người dùng đang đặt tiêu điểm bàn phím (`focus`) trong thông báo.
+     - **Đồng bộ Trạng Thái Kênh (`scope = "channel"`):** Các cảnh báo cấp tài khoản (như `yt_thumb_phone_verify` khi gặp popup yêu cầu xác minh SĐT để mở Custom Thumbnail) tự động lưu vào `channels.json`, hiển thị sẵn pill cảnh báo trên thẻ Kênh ở Bước 2 (`ChannelSelector.tsx`) và Bảng Kênh ở Page 3 (`AccountsPage.tsx`), đồng thời tự gỡ ngay khi lần đăng kế tiếp gắn thumbnail thành công (hoặc gỡ thủ công qua API).
 
 ---
 
@@ -128,11 +134,12 @@ social_media_poster/
 | `POST /api/profiles/{id}/kill` | Tắt profile đang chạy | `{ ok, profile }` |
 | `DELETE /api/profiles/{id}` | Xóa profile Camoufox (`?delete_channels=1` xóa kèm kênh) | `{ ok, removed_channels }` |
 | `POST /api/profiles/threads-login` | Khởi tạo/mở profile `threads` tới trang đăng nhập Threads | `{ ok, profile, message }` |
-| `GET /api/channels` | Danh sách kênh từ `ChannelStore` (kèm cờ `quota_exhausted` 24h) | `{ channels, supported_platforms }` |
+| `GET /api/channels` | Danh sách kênh từ `ChannelStore` (kèm `quota_exhausted` 24h & `warnings[]`) | `{ channels, supported_platforms }` |
 | `POST /api/channels` | Thêm hoặc cập nhật kênh MXH thủ công | `201 { channel }` |
 | `DELETE /api/channels/{uid}` | Xóa 1 kênh khỏi `channels.json` | `{ ok: true }` |
 | `POST /api/channels/bulk-delete` | Xóa hàng loạt nhiều kênh theo `uids` | `{ ok: true, removed }` |
 | `POST /api/channels/{uid}/clear-quota` | Gỡ thủ công cờ giới hạn upload 24h của kênh | `{ ok: true, channel }` |
+| `POST /api/channels/{uid}/clear-warning` | Gỡ thủ công cảnh báo cấp kênh (`{"code": "..."}` hoặc toàn bộ) | `{ ok: true, channel }` |
 | `POST /api/channels/scan` | Khởi chạy lô quét kênh đa luồng (`1–8` workers) | `202 { scan }` |
 | `GET /api/channels/scan` | Trạng thái lô quét kênh hiện tại / gần nhất | `{ scan }` |
 | `GET /api/outputs` | Liệt kê file `.mp4` có sẵn trong `output/` | `{ files: [StoredVideo] }` |
@@ -175,6 +182,9 @@ social_media_poster/
     - *Bị lỗi (`failed`):* **`↻ Thử lại bước lỗi`** · **`⟲ Chạy lại mới`** · **`🗑 Xóa`**
     - *Chờ duyệt (`awaiting_review`):* **`✎ Duyệt & Sửa`** · **`⏸ Tạm dừng`** · **`✕ Hủy`**
     - *Đã hủy / Hoàn tất:* **`↻ Chạy lại`** *(khi đã hủy)* · **`🗑 Xóa khỏi hàng đợi`**
+- **Theo dõi Job Đăng Bài & Hiển thị Đa Cảnh Báo (`PublishJob` + `ChannelWarning[]`):**
+  - Tự động phân biệt rõ 4 nhóm kết quả trên thẻ Job: **Hoàn tất sạch (`✓ Hoàn tất`)**, **Hoàn tất kèm cảnh báo (`⚠ Hoàn tất · N cảnh báo`)**, **Giới hạn lượt ngày (`⚠ Đã hết lượt upload`)**, và **Lỗi kỹ thuật (`! Thất bại` / `Xong một phần`)**.
+  - Với các kênh đăng thành công nhưng có `warnings[]` (ví dụ chưa xác minh SĐT để bật Custom Thumbnail trên YouTube), dòng kênh giữ nguyên nút **Xem video** + **Copy link**, hiển thị pill vàng theo `badge` và khung callout chi tiết theo `message`.
 
 ### 5.2. Page 1 — `Tạo Video Threads`
 - **Bố cục 2 cột trên cùng cao bằng nhau (`Equal-Height 50/50 Split`):**

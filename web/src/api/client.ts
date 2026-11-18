@@ -388,6 +388,16 @@ export async function clearChannelQuota(uid: string): Promise<SocialChannel> {
   return data.channel;
 }
 
+export async function clearChannelWarning(uid: string, code?: string): Promise<SocialChannel> {
+  const res = await fetch(`/api/channels/${encodeURIComponent(uid)}/clear-warning`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(code ? { code } : {}),
+  });
+  const data = await parseJson<{ ok: boolean; channel: SocialChannel }>(res);
+  return data.channel;
+}
+
 export async function fetchScanState(): Promise<ScanStateDTO> {
   const res = await fetch("/api/channels/scan");
   const data = await parseJson<{ scan: ScanStateDTO }>(res);

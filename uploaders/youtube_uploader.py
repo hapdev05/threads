@@ -158,6 +158,7 @@ class UploadResult:
     visibility: str
     thumbnail_applied: Optional[bool] = None
     thumbnail_note: str = ""
+    thumbnail_warning_code: str = ""
 
 
 def _click_radio(scope: Locator | Page, selector: str) -> None:
@@ -489,29 +490,50 @@ def _dismiss_studio_modals(page: Page) -> None:
 
 
 def _dismiss_secondary_feature_dialog(page: Page) -> str:
-    """Close any secondary feature-eligibility/phone-verification dialog outside ytcp-uploads-dialog."""
+    """Detect and cancel any feature-eligibility / phone-verification upsell dialog (e.g. 'Unlock more on YouTube')."""
     try:
         msg = page.evaluate(
             """() => {
                 const dialogs = Array.from(document.querySelectorAll(
-                    'ytcp-feature-eligibility-dialog, tp-yt-paper-dialog, ytcp-dialog'
+                    'ytcp-upsell-dialog, ytcp-feature-eligibility-upsell-dialog, ' +
+                    'ytcp-feature-eligibility-dialog, ytcp-confirmation-dialog, ' +
+                    'tp-yt-paper-dialog, ytcp-dialog, dialog, [role="dialog"]'
                 ));
                 for (const dlg of dialogs) {
-                    if (dlg.closest('ytcp-uploads-dialog')) continue;
+                    if (dlg.matches('ytcp-uploads-dialog')) continue;
+                    if (dlg.querySelector('#title-textarea, ytcp-video-metadata-editor')) continue;
                     const style = window.getComputedStyle(dlg);
-                    const isVisible = (dlg.offsetParent !== null || dlg.hasAttribute('opened')) &&
-                        style.display !== 'none' && style.visibility !== 'hidden';
-                    if (!isVisible) continue;
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const rect = dlg.getBoundingClientRect();
+                    if (rect.width < 50 || rect.height < 50) continue;
+
                     const txt = (dlg.innerText || '').trim();
                     if (!txt) continue;
-                    const isFeatureGate = dlg.matches('ytcp-feature-eligibility-dialog') ||
-                        /phone|verify|eligible|gain access|intermediate|xác minh|tính năng|số điện thoại|đủ điều kiện/i.test(txt);
+                    const isFeatureGate =
+                        dlg.matches('ytcp-upsell-dialog, ytcp-feature-eligibility-upsell-dialog, ytcp-feature-eligibility-dialog') ||
+                        /unlock more on youtube|verify your phone number|add custom thumbnails|phone|verify|eligible|gain access|intermediate|mở khóa thêm|sử dụng thêm tính năng|xác minh số điện thoại|hình thu nhỏ tùy chỉnh|xác minh|số điện thoại|đủ điều kiện/i.test(txt);
                     if (!isFeatureGate) continue;
+
                     const closeBtn = dlg.querySelector(
-                        '#close-button button, #cancel-button button, #dismiss-button button, ' +
+                        '#cancel-button button, ytcp-button#cancel-button button, ' +
+                        '#secondary-action-button button, #close-button button, #dismiss-button button, ' +
+                        'button[aria-label="Cancel"], button[aria-label="Hủy"], button[aria-label="Huỷ"], ' +
                         'button[aria-label="Close"], button[aria-label="Đóng"]'
                     );
-                    if (closeBtn) closeBtn.click();
+                    if (closeBtn) {
+                        closeBtn.click();
+                        return txt.slice(0, 300);
+                    }
+
+                    const buttons = Array.from(dlg.querySelectorAll('button'));
+                    for (const btn of buttons) {
+                        const label = (btn.innerText || btn.textContent || '').trim();
+                        if (!label || /verify|xác minh/i.test(label)) continue;
+                        if (/^(cancel|hủy|huỷ|close|đóng|not now|để sau|got it|đã hiểu)$/i.test(label)) {
+                            btn.click();
+                            return txt.slice(0, 300);
+                        }
+                    }
                     return txt.slice(0, 300);
                 }
                 return '';
@@ -522,10 +544,15 @@ def _dismiss_secondary_feature_dialog(page: Page) -> str:
         return ""
 
 
-def _upload_thumbnail(page: Page, dialog: Locator, thumbnail_path: Optional[str]) -> tuple[Optional[bool], str]:
-    """Upload custom thumbnail inside ytcp-uploads-dialog and wait until YouTube confirms selection."""
+def _upload_thumbnail(
+    page: Page, dialog: Locator, thumbnail_path: Optional[str]
+) -> tuple[Optional[bool], str, str]:
+    """Click Thumbnail Button #1 ('Upload file'), handle phone-verify popup, and confirm draft persistence.
+
+    Returns `(thumbnail_applied, warning_code, warning_note)`.
+    """
     if not thumbnail_path:
-        return None, ""
+        return None, "", ""
 
     resolved_thumb = str(Path(thumbnail_path).expanduser().resolve())
     thumb_editor = dialog.locator("ytcp-video-thumbnail-editor").first
@@ -533,44 +560,68 @@ def _upload_thumbnail(page: Page, dialog: Locator, thumbnail_path: Optional[str]
         thumb_editor.wait_for(state="visible", timeout=8000)
         thumb_editor.scroll_into_view_if_needed()
     except Exception:
-        return False, "Không tìm thấy khung Thumbnail trên YouTube Studio"
+        return False, "yt_thumb_missing_editor", "Không tìm thấy khung gắn Thumbnail trên YouTube Studio."
 
+    select_btn = thumb_editor.locator(
+        "ytcp-thumbnail-uploader button#select-button, "
+        "ytcp-thumbnail-editor button#select-button, "
+        "ytcp-video-custom-still-editor button#select-button, "
+        "button#select-button"
+    ).first
     thumb_input = thumb_editor.locator("input#file-loader, input[type='file']").first
-    for _ in range(12):  # wait up to 6s for Polymer <ps-dom-if> to mount input#file-loader
-        if thumb_input.count() > 0:
+
+    for _ in range(12):  # wait up to 6s for Polymer <ps-dom-if> to mount button#select-button
+        if (select_btn.count() > 0 and select_btn.is_visible()) or thumb_input.count() > 0:
             break
         page.wait_for_timeout(500)
 
-    if thumb_input.count() > 0:
-        if thumb_input.is_disabled():
-            return False, "Kênh chưa mở khóa Custom Thumbnail (cần xác minh SĐT)"
-        thumb_input.set_input_files(resolved_thumb)
-    else:
-        select_btn = thumb_editor.locator(
-            "ytcp-thumbnail-uploader button#select-button, ytcp-video-custom-still-editor button#select-button"
-        ).first
-        if select_btn.count() == 0 or not select_btn.is_visible():
-            return False, "Kênh chưa mở khóa Custom Thumbnail (cần xác minh SĐT)"
+    phone_verify_msg = "Video đã đăng nhưng chưa gắn được Thumbnail — cần xác minh SĐT trên YouTube Studio để mở khóa."
+
+    if select_btn.count() > 0 and select_btn.is_visible():
+        if select_btn.is_disabled() or select_btn.get_attribute("aria-disabled") == "true":
+            return False, "yt_thumb_phone_verify", phone_verify_msg
         try:
-            with page.expect_file_chooser(timeout=2500) as fc_info:
+            with page.expect_file_chooser(timeout=4000) as fc_info:
                 select_btn.click()
             fc_info.value.set_files(resolved_thumb)
         except Exception:
-            _dismiss_secondary_feature_dialog(page)
-            return False, "Kênh chưa xác minh SĐT để bật Custom Thumbnail"
-
-    for _ in range(40):  # wait up to 20s for upload + preview confirmation
+            page.wait_for_timeout(600)
+            gate_msg = _dismiss_secondary_feature_dialog(page)
+            if not gate_msg:
+                page.wait_for_timeout(500)
+                gate_msg = _dismiss_secondary_feature_dialog(page)
+            if gate_msg:
+                page.wait_for_timeout(400)
+                return False, "yt_thumb_phone_verify", phone_verify_msg
+            if thumb_input.count() > 0 and not thumb_input.is_disabled():
+                thumb_input.set_input_files(resolved_thumb)
+            else:
+                return False, "yt_thumb_phone_verify", phone_verify_msg
+    else:
         if _dismiss_secondary_feature_dialog(page):
-            return False, "Kênh chưa xác minh SĐT để bật Custom Thumbnail"
+            page.wait_for_timeout(400)
+            return False, "yt_thumb_phone_verify", phone_verify_msg
+        if thumb_input.count() == 0 or thumb_input.is_disabled():
+            return False, "yt_thumb_phone_verify", phone_verify_msg
+        thumb_input.set_input_files(resolved_thumb)
+
+    # Give Polymer 1s to start XHR thumbnail upload or open any asynchronous eligibility modal
+    page.wait_for_timeout(1000)
+    stable_ticks = 0
+
+    for _ in range(50):  # wait up to 25s for server upload + draft save confirmation
+        if _dismiss_secondary_feature_dialog(page):
+            page.wait_for_timeout(400)
+            return False, "yt_thumb_phone_verify", phone_verify_msg
 
         err_loc = thumb_editor.locator(".error-tip-container").first
         if err_loc.count() > 0 and err_loc.is_visible():
             err_txt = err_loc.inner_text().strip()
             if err_txt:
-                return False, f"YouTube từ chối ảnh bìa: {err_txt}"
+                return False, "yt_thumb_rejected", f"YouTube từ chối ảnh bìa: {err_txt}"
 
         state = thumb_editor.evaluate(
-            """(ed) => {
+            r"""(ed) => {
                 const up = ed.querySelector('ytcp-thumbnail-uploader');
                 if (!up) return { found: false };
                 const hasSelected = up.hasAttribute('selected');
@@ -580,8 +631,14 @@ def _upload_thumbnail(page: Page, dialog: Locator, thumbnail_path: Optional[str]
                 );
                 const img = up.querySelector('img#img-with-fallback, img');
                 const imgSrc = img ? (img.getAttribute('src') || img.src || '') : '';
-                const imgOk = Boolean(img && imgSrc && (!img.complete || img.naturalWidth > 0));
-                return { found: true, hasSelected, isUploading, activeSpinner, imgOk };
+                const imgOk = Boolean(img && imgSrc && img.complete && img.naturalWidth > 0);
+                const dlg = ed.closest('ytcp-uploads-dialog');
+                let isSavingDraft = false;
+                if (dlg) {
+                    const headerTxt = (dlg.querySelector('.header, #header, ytcp-uploads-dialog-header') || {}).innerText || '';
+                    isSavingDraft = /saving\.\.\.|đang lưu\.\.\./i.test(headerTxt);
+                }
+                return { found: true, hasSelected, isUploading, activeSpinner, imgOk, isSavingDraft };
             }"""
         )
         if (
@@ -590,13 +647,17 @@ def _upload_thumbnail(page: Page, dialog: Locator, thumbnail_path: Optional[str]
             and not state.get("isUploading")
             and not state.get("activeSpinner")
             and state.get("imgOk")
+            and not state.get("isSavingDraft")
         ):
-            page.wait_for_timeout(800)
-            return True, ""
+            stable_ticks += 1
+            if stable_ticks >= 3:
+                return True, "", ""
+        else:
+            stable_ticks = 0
 
         page.wait_for_timeout(500)
 
-    return False, "Quá thời gian chờ YouTube tải xong ảnh bìa"
+    return False, "yt_thumb_timeout", "Video đã đăng nhưng quá thời gian chờ YouTube lưu ảnh bìa."
 
 
 _CREATE_BTN_SELECTOR = (
@@ -910,7 +971,7 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     _check_upload_error(page, dialog)
     _fill_contenteditable(dialog, "#description-textarea #textbox", cfg.description)
 
-    thumb_applied, thumb_note = _upload_thumbnail(page, dialog, cfg.thumbnail_path)
+    thumb_applied, thumb_warn_code, thumb_note = _upload_thumbnail(page, dialog, cfg.thumbnail_path)
 
     _select_playlists(page, dialog, cfg.playlists)
 
@@ -946,8 +1007,33 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     _configure_visibility(page, dialog, cfg)
     if not cfg.dry_run:
         if thumb_applied:
-            for _ in range(10):
-                if dialog.locator("ytcp-thumbnail-uploader[uploading]").count() == 0:
+            # Ensure thumbnail is still marked [selected] (in case SD frame extraction stole selection) and draft save finished
+            try:
+                reselected = dialog.evaluate(
+                    """(dlg) => {
+                        const up = dlg.querySelector('ytcp-video-thumbnail-editor ytcp-thumbnail-uploader');
+                        if (!up) return false;
+                        if (!up.hasAttribute('selected')) {
+                            const target = up.querySelector('#thumbnail-container, #container, img') || up;
+                            target.click();
+                            return true;
+                        }
+                        return false;
+                    }"""
+                )
+                if reselected:
+                    page.wait_for_timeout(1200)
+            except Exception:
+                pass
+            for _ in range(16):
+                still_busy = dialog.evaluate(
+                    r"""(dlg) => {
+                        if (dlg.querySelector('ytcp-thumbnail-uploader[uploading]')) return true;
+                        const hdr = (dlg.querySelector('.header, #header, ytcp-uploads-dialog-header') || {}).innerText || '';
+                        return /saving\.\.\.|đang lưu\.\.\./i.test(hdr);
+                    }"""
+                )
+                if not still_busy:
                     break
                 page.wait_for_timeout(500)
         done_btn = dialog.locator("#done-button button").first
@@ -982,6 +1068,7 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
         visibility=cfg.visibility.upper(),
         thumbnail_applied=thumb_applied,
         thumbnail_note=thumb_note,
+        thumbnail_warning_code=thumb_warn_code,
     )
 
 

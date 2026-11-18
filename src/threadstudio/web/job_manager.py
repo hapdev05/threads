@@ -14,8 +14,10 @@ import uuid
 from ..core.config import project_root
 from ..services.channel_store import SocialChannel
 from ..services.publisher import (
+    ChannelWarning,
     PublishChannelResult,
     PublishRequest,
+    build_channel_warning,
     classify_publish_error,
     publish_to_channels,
 )
@@ -38,6 +40,8 @@ class JobChannelState:
     detail: str = "Đang chờ xử lý..."
     video_link: str = ""
     error_code: str = ""
+    warnings: list[dict[str, str]] = field(default_factory=list)
+    cleared_warning_codes: list[str] = field(default_factory=list)
 
     @classmethod
     def from_channel(cls, ch: SocialChannel) -> JobChannelState:
@@ -62,6 +66,20 @@ class JobChannelState:
                 raw_status = "quota_exceeded"
                 raw_code = "quota_exceeded"
                 raw_detail = normalized_detail
+
+        raw_warnings_in = raw.get("warnings") or []
+        warnings_list: list[dict[str, str]] = [
+            ChannelWarning.from_dict(w).to_dict()
+            for w in raw_warnings_in
+            if isinstance(w, dict)
+        ]
+        # Upgrade legacy inline "· ⚠ ..." notes from older web_jobs.json records automatically
+        if not warnings_list and raw_status == "success" and "· ⚠" in raw_detail:
+            base_detail, legacy_note = raw_detail.split("· ⚠", 1)
+            raw_detail = base_detail.strip()
+            warnings_list.append(build_channel_warning("", legacy_note.strip()).to_dict())
+
+        cleared_codes = [str(c).strip() for c in (raw.get("cleared_warning_codes") or []) if str(c).strip()]
         return cls(
             uid=str(raw.get("uid", "")),
             platform=str(raw.get("platform", "")),
@@ -74,6 +92,8 @@ class JobChannelState:
             detail=raw_detail,
             video_link=str(raw.get("video_link", "")),
             error_code=raw_code,
+            warnings=warnings_list,
+            cleared_warning_codes=cleared_codes,
         )
 
 
@@ -411,6 +431,7 @@ class JobManager:
                 job = self._jobs[job_id]
                 ok_count = 0
                 err_count = 0
+                warn_count = 0
                 for ch_state in job.channels:
                     res = result_map.get(ch_state.uid)
                     if res is None:
@@ -419,9 +440,15 @@ class JobManager:
                         err_count += 1
                     elif res.ok:
                         ch_state.status = "success"
-                        ch_state.detail = res.detail
+                        clean_detail = res.detail
+                        if res.warnings and "· ⚠" in clean_detail:
+                            clean_detail = clean_detail.split("· ⚠", 1)[0].strip()
+                        ch_state.detail = clean_detail
                         ch_state.video_link = res.video_link
                         ch_state.error_code = ""
+                        ch_state.warnings = [w.to_dict() for w in res.warnings]
+                        ch_state.cleared_warning_codes = list(res.cleared_warning_codes)
+                        warn_count += len(ch_state.warnings)
                         ok_count += 1
                     else:
                         code = res.error_code
@@ -431,6 +458,8 @@ class JobManager:
                         ch_state.error_code = code
                         ch_state.detail = detail
                         ch_state.status = "quota_exceeded" if code == "quota_exceeded" else "error"
+                        ch_state.warnings = []
+                        ch_state.cleared_warning_codes = []
                         err_count += 1
 
                 if ok_count > 0 and err_count == 0:
@@ -440,7 +469,10 @@ class JobManager:
                 else:
                     job.status = "failed"
                 job.finished_at = _now_iso()
-                job.logs.append(f"[{_now_iso()}] Hoàn tất job: {ok_count} thành công, {err_count} lỗi.")
+                warn_note = f" ({warn_count} cảnh báo)" if warn_count > 0 else ""
+                job.logs.append(
+                    f"[{_now_iso()}] Hoàn tất job: {ok_count} thành công{warn_note}, {err_count} lỗi."
+                )
                 self._save_locked()
                 final_snapshot = job.to_dict()
 

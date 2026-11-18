@@ -1,5 +1,13 @@
 export type PlatformId = "youtube" | "tiktok" | "facebook" | "instagram" | "threads" | string;
 
+export interface ChannelWarning {
+  code: string;
+  badge: string;
+  message: string;
+  scope?: "job" | "channel";
+  updated_at?: string;
+}
+
 export interface SocialChannel {
   uid: string;
   platform: PlatformId;
@@ -15,6 +23,7 @@ export interface SocialChannel {
   supported: boolean;
   quota_exhausted?: boolean;
   quota_exhausted_at?: string;
+  warnings?: ChannelWarning[];
   extra?: Record<string, unknown>;
 }
 
@@ -52,6 +61,8 @@ export interface JobChannelState {
   detail: string;
   video_link: string;
   error_code?: string;
+  warnings?: ChannelWarning[];
+  cleared_warning_codes?: string[];
 }
 
 export interface PublishJob {

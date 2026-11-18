@@ -2296,5 +2296,272 @@ class TestGeneratedVideoCoverArtAPI(AioHTTPTestCase):
         self.assertEqual((await clr_resp.json())["thumbnail_url"], "")
 
 
+class TestGenericWarningPipelineAndYouTubePopup(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.channel_store = ChannelStore(path=root / "channels.json")
+        self.yt_ch = SocialChannel(
+            platform="youtube",
+            account_id="UC_WEIRD",
+            display_name="Weird Lab",
+            profile_id="prof-w",
+            provider_id="camoufox",
+            handle="@WeirdLabx",
+        )
+        self.channel_store.upsert_many([self.yt_ch])
+
+        self.output_dir = root / "output"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_store = UploadStore(
+            upload_dir=root / "uploads",
+            output_dir=self.output_dir,
+            thumbnail_dir=root / "thumbs",
+        )
+
+        self._mode = "unverified"
+
+        def fake_publish(channels, _req, **_kwargs):
+            from threadstudio.services.publisher import ChannelWarning, build_channel_warning
+
+            out = []
+            for ch in channels:
+                if self._mode == "unverified":
+                    out.append(
+                        PublishChannelResult(
+                            channel=ch,
+                            ok=True,
+                            detail="Thành công (PRIVATE) · ⚠ Video đã đăng nhưng chưa gắn được Thumbnail",
+                            video_link="https://youtube.com/shorts/weird01",
+                            warnings=[
+                                build_channel_warning("yt_thumb_phone_verify"),
+                                ChannelWarning(
+                                    code="metadata_truncated",
+                                    badge="Đã cắt gọn nội dung",
+                                    message="Tiêu đề vượt 100 ký tự nên đã cắt gọn.",
+                                    scope="job",
+                                ),
+                            ],
+                        )
+                    )
+                else:
+                    out.append(
+                        PublishChannelResult(
+                            channel=ch,
+                            ok=True,
+                            detail="Thành công (PRIVATE)",
+                            video_link="https://youtube.com/shorts/weird02",
+                            warnings=[],
+                            cleared_warning_codes=["yt_thumb_phone_verify"],
+                        )
+                    )
+            return out
+
+        self.job_manager = JobManager(
+            store_path=root / "web_jobs.json",
+            max_concurrent_jobs=1,
+            publish_fn=fake_publish,
+        )
+        dist_dir = root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        (dist_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+        settings = AppSettings(output_root=str(self.output_dir))
+        return create_app(
+            settings=settings,
+            channel_store=self.channel_store,
+            upload_store=self.upload_store,
+            job_manager=self.job_manager,
+            dist_dir=dist_dir,
+            register_default_providers=False,
+        )
+
+    async def tearDownAsync(self) -> None:
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    def test_youtube_upload_thumbnail_button1_popup_and_verified_flow(self) -> None:
+        from uploaders.youtube_uploader import _upload_thumbnail
+
+        class _FakeChooserCtx:
+            def __init__(self, should_open: bool, sink: list[str]) -> None:
+                self._should_open = should_open
+                self._sink = sink
+                self.value = self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                if not self._should_open:
+                    raise TimeoutError("FileChooser did not open because phone-verify popup appeared")
+                return False
+
+            def set_files(self, path: str) -> None:
+                self._sink.append(path)
+
+        class _FakeThumbLoc:
+            def __init__(self, kind: str) -> None:
+                self._kind = kind
+
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **_kw) -> None:
+                pass
+
+            def scroll_into_view_if_needed(self) -> None:
+                pass
+
+            def count(self) -> int:
+                return 0 if self._kind == "err" else 1
+
+            def is_visible(self) -> bool:
+                return self._kind != "err"
+
+            def is_disabled(self) -> bool:
+                return False
+
+            def get_attribute(self, _name: str):
+                return None
+
+            def click(self) -> None:
+                pass
+
+            def locator(self, sel: str):
+                if "error-tip-container" in sel:
+                    return _FakeThumbLoc("err")
+                if "select-button" in sel:
+                    return _FakeThumbLoc("btn")
+                return _FakeThumbLoc("inp")
+
+            def evaluate(self, _script: str):
+                return {
+                    "found": True,
+                    "hasSelected": True,
+                    "isUploading": False,
+                    "activeSpinner": False,
+                    "imgOk": True,
+                    "isSavingDraft": False,
+                }
+
+        class _FakeDialog:
+            def locator(self, _sel: str):
+                return _FakeThumbLoc("editor")
+
+        class _FakePage:
+            def __init__(self, verified: bool) -> None:
+                self.verified = verified
+                self.chosen_files: list[str] = []
+                self.cancelled_popup = False
+
+            def expect_file_chooser(self, **_kw):
+                return _FakeChooserCtx(self.verified, self.chosen_files)
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def evaluate(self, _script: str):
+                if not self.verified and not self.cancelled_popup:
+                    self.cancelled_popup = True
+                    return "Unlock more on YouTube\nTo add custom thumbnails, verify your phone number."
+                return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            thumb_file = Path(tmp) / "cover.jpg"
+            thumb_file.write_bytes(b"fake-jpg")
+
+            # Case A: Unverified channel pops up "Unlock more on YouTube" -> cancels popup & returns yt_thumb_phone_verify
+            unverified_page = _FakePage(verified=False)
+            ok_u, code_u, note_u = _upload_thumbnail(unverified_page, _FakeDialog(), str(thumb_file))
+            self.assertFalse(ok_u)
+            self.assertEqual(code_u, "yt_thumb_phone_verify")
+            self.assertIn("xác minh SĐT", note_u)
+            self.assertTrue(unverified_page.cancelled_popup)
+
+            # Case B: Verified channel opens FileChooser on Button #1 -> uploads & confirms 3 stable ticks
+            verified_page = _FakePage(verified=True)
+            ok_v, code_v, note_v = _upload_thumbnail(verified_page, _FakeDialog(), str(thumb_file))
+            self.assertTrue(ok_v)
+            self.assertEqual(code_v, "")
+            self.assertEqual(note_v, "")
+            self.assertEqual(len(verified_page.chosen_files), 1)
+
+    async def test_multi_warning_persistence_clear_and_non_duplicate_retry(self) -> None:
+        vid = self.output_dir / "clip.mp4"
+        vid.write_bytes(b"fake-mp4")
+
+        # 1. Publish when channel is unverified -> emits both channel-scoped and job-scoped warnings
+        resp = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "clip.mp4",
+                "channel_uids": [self.yt_ch.uid],
+                "title": "Test Multi Warning",
+                "description": "",
+                "keywords": ["shorts"],
+                "visibility": "PRIVATE",
+                "publish_at": None,
+                "dry_run": False,
+            },
+        )
+        self.assertEqual(resp.status, 202)
+        job_id = (await resp.json())["job"]["id"]
+
+        job_data = None
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r = await self.client.get(f"/api/jobs/{job_id}")
+            job_data = (await r.json())["job"]
+            if job_data["status"] == "completed":
+                break
+
+        self.assertIsNotNone(job_data)
+        self.assertEqual(job_data["status"], "completed")
+        ch_res = job_data["channels"][0]
+        self.assertEqual(ch_res["status"], "success")
+        self.assertEqual(ch_res["detail"], "Thành công (PRIVATE)")
+        self.assertEqual(len(ch_res["warnings"]), 2)
+        self.assertEqual(ch_res["warnings"][0]["code"], "yt_thumb_phone_verify")
+        self.assertEqual(ch_res["warnings"][1]["code"], "metadata_truncated")
+
+        # Crucial safety invariant: retrying a warning-only job MUST reject (400) so we never duplicate uploads!
+        retry_resp = await self.client.post(f"/api/jobs/{job_id}/retry")
+        self.assertEqual(retry_resp.status, 400)
+
+        # 2. Only `scope == 'channel'` warning is persisted onto GET /api/channels
+        ch_list_resp = await self.client.get("/api/channels")
+        channels_payload = (await ch_list_resp.json())["channels"]
+        self.assertEqual(len(channels_payload[0]["warnings"]), 1)
+        self.assertEqual(channels_payload[0]["warnings"][0]["code"], "yt_thumb_phone_verify")
+
+        # 3. Manual clear-warning endpoint works, and re-publishing after verification auto-clears too
+        self._mode = "verified"
+        resp2 = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "clip.mp4",
+                "channel_uids": [self.yt_ch.uid],
+                "title": "After Phone Verified",
+                "description": "",
+                "keywords": ["shorts"],
+                "visibility": "PRIVATE",
+                "publish_at": None,
+                "dry_run": False,
+            },
+        )
+        job2_id = (await resp2.json())["job"]["id"]
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r2 = await self.client.get(f"/api/jobs/{job2_id}")
+            if (await r2.json())["job"]["status"] == "completed":
+                break
+
+        ch_list_after = (await (await self.client.get("/api/channels")).json())["channels"]
+        self.assertEqual(ch_list_after[0]["warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

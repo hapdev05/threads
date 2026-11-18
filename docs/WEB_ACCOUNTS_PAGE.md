@@ -17,7 +17,7 @@ Tài liệu này đặc tả toàn bộ kiến trúc Backend, hợp đồng API/
 3. **Bất đồng bộ hoàn toàn trên `aiohttp` (`AccountManager`):**
    - Mọi tác vụ blocking (`list_profiles`, `start_profile`, `kill_profile`, `scan_channels`, `test_donut`) đều chạy trên worker thread (`asyncio.to_thread` / `ThreadPoolExecutor`), tuyệt đối không chặn `asyncio` event loop phục vụ SSE và video preview.
 4. **An toàn Trạng thái, Dọn dẹp Tiến trình & Bảo mật:**
-   - **Bảo toàn Cooldown 24h (`quota_exhausted_at`):** Khi quét lại kênh (`upsert_scanned`), hệ thống merge giữ lại `extra["quota_exhausted_at"]` của kênh cũ thay vì ghi đè trắng dữ liệu `extra`, đồng thời cung cấp nút gỡ giới hạn thủ công khi người dùng đã xác minh kênh.
+   - **Bảo toàn Cooldown 24h (`quota_exhausted_at`) & Cảnh báo cấp kênh (`extra["warnings"]`):** Khi quét lại kênh (`upsert_scanned`), hệ thống merge giữ lại `extra["quota_exhausted_at"]` và `extra["warnings"]` của kênh cũ thay vì ghi đè trắng dữ liệu `extra`, đồng thời cung cấp nút gỡ giới hạn / gỡ cảnh báo thủ công ngay khi người dùng đã xác minh kênh (hoặc tự động gỡ khi lần đăng sau thành công).
    - **Đóng sạch trình duyệt khi tắt Web Server:** Hook `app.on_cleanup` tự động gọi `AccountManager.shutdown()` và `CamoufoxProvider.kill_all()` để giải phóng file lock và flush cookie xuống đĩa.
    - **Che thông tin nhạy cảm:** Mật khẩu trong chuỗi Proxy (`http://user:••••@ip:port`) và `donut_api_key` (`••••abcd`) luôn được che trước khi trả JSON ra trình duyệt.
    - **Chuẩn hóa thông minh Proxy MMO:** Hỗ trợ nhập cả định dạng chuẩn `http://user:pass@ip:port`, `socks5://user:pass@ip:port` lẫn định dạng phổ biến `ip:port:user:pass` (tự chuẩn hóa sang URL hợp lệ cho Playwright/Camoufox).
@@ -57,6 +57,7 @@ Tài liệu này đặc tả toàn bộ kiến trúc Backend, hợp đồng API/
 | `DELETE /api/channels/{uid}` | Xóa 1 kênh theo `uid` | `{ ok: true }` |
 | `POST /api/channels/bulk-delete` | Xóa nhanh danh sách kênh theo `uids` | `{ ok: true, removed: number }` |
 | `POST /api/channels/{uid}/clear-quota` | Gỡ thủ công cờ giới hạn upload 24h (`quota_exhausted_at`) | `{ ok: true, channel }` |
+| `POST /api/channels/{uid}/clear-warning` | Gỡ thủ công cảnh báo cấp kênh (`extra.warnings`) sau khi đã xác minh kênh | `{ ok: true, channel }` |
 | `POST /api/channels/scan` | Khởi chạy lô quét kênh đa luồng (`provider_id`, `profile_ids`, `platforms`, `concurrency`) | `202 { scan: ScanStateDTO }` |
 | `GET /api/channels/scan` | Trạng thái lô quét kênh hiện tại / gần nhất | `{ scan: ScanStateDTO }` |
 

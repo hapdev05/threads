@@ -34,6 +34,7 @@ import {
   ApiRequestError,
   bulkDeleteChannels,
   clearChannelQuota,
+  clearChannelWarning,
   createBrowserProfile,
   createManualChannel,
   deleteBrowserProfile,
@@ -624,6 +625,16 @@ export function AccountsPage({
       onChannelsMutated();
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "Không thể gỡ giới hạn.");
+    }
+  };
+
+  const handleClearWarning = async (ch: SocialChannel, code: string, badge: string) => {
+    try {
+      await clearChannelWarning(ch.uid, code);
+      showToast("success", `Đã gỡ cảnh báo '${badge}' cho '${ch.display_name}'.`);
+      onChannelsMutated();
+    } catch (err) {
+      showToast("error", err instanceof Error ? err.message : "Không thể gỡ cảnh báo.");
     }
   };
 
@@ -1236,7 +1247,7 @@ export function AccountsPage({
                               {ch.quota_exhausted && (
                                 <span className="quota-inline-group">
                                   <span className="quota-pill">
-                                    <AlertTriangle size={11} />
+                                    <AlertTriangle size={11} aria-hidden="true" />
                                     Hết lượt 24h
                                   </span>
                                   <button
@@ -1244,11 +1255,28 @@ export function AccountsPage({
                                     className="quota-reset-btn"
                                     onClick={() => void handleClearQuota(ch)}
                                   >
-                                    <RotateCcw size={10} />
+                                    <RotateCcw size={10} aria-hidden="true" />
                                     Gỡ giới hạn
                                   </button>
                                 </span>
                               )}
+                              {(ch.warnings ?? []).map((w) => (
+                                <span key={w.code} className="quota-inline-group" title={w.message}>
+                                  <span className="quota-pill">
+                                    <AlertTriangle size={11} aria-hidden="true" />
+                                    {w.badge}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="quota-reset-btn"
+                                    aria-label={`Gỡ cảnh báo ${w.badge} cho ${ch.display_name}`}
+                                    onClick={() => void handleClearWarning(ch, w.code, w.badge)}
+                                  >
+                                    <RotateCcw size={10} aria-hidden="true" />
+                                    Đã xử lý
+                                  </button>
+                                </span>
+                              ))}
                               {!ch.supported && (
                                 <span className="dim">Chưa có auto-uploader</span>
                               )}

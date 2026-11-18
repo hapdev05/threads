@@ -173,10 +173,16 @@ export function ChannelSelector({
                     </span>
                     {ch.quota_exhausted && (
                       <span className="quota-pill" title="Kênh này đã đạt giới hạn tải lên trong 24h gần nhất">
-                        <AlertTriangle size={11} />
+                        <AlertTriangle size={11} aria-hidden="true" />
                         Đã hết lượt upload
                       </span>
                     )}
+                    {(ch.warnings ?? []).map((w) => (
+                      <span key={w.code} className="quota-pill" title={w.message}>
+                        <AlertTriangle size={11} aria-hidden="true" />
+                        {w.badge}
+                      </span>
+                    ))}
                     {!ch.supported && <span className="dim">Chưa hỗ trợ</span>}
                   </div>
                   <div
