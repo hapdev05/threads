@@ -161,11 +161,16 @@ def publish_to_channels(
                         res_obj = r.get("result") or {}
                         link = str(res_obj.get("video_link", ""))
                         vis = str(res_obj.get("visibility", request.visibility))
+                        thumb_note = str(res_obj.get("thumbnail_note") or "").strip()
+                        detail_msg = f"Thành công ({vis})" + (" [Dry-run]" if request.dry_run else "")
+                        if thumb_note:
+                            _emit(f"[Đăng Bài] ⚠ ({yt_ch.display_name}) {thumb_note}")
+                            detail_msg += f" · ⚠ {thumb_note}"
                         out.append(
                             PublishChannelResult(
                                 channel=yt_ch,
                                 ok=True,
-                                detail=f"Thành công ({vis})" + (" [Dry-run]" if request.dry_run else ""),
+                                detail=detail_msg,
                                 video_link=link,
                             )
                         )

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, CheckSquare, RefreshCw, Square } from "lucide-react";
+import { AlertTriangle, CheckSquare, RefreshCw, Square, Users } from "lucide-react";
 import type { SocialChannel } from "../types/api";
+import { ChannelAvatar } from "./ChannelAvatar";
 
 interface ChannelSelectorProps {
   channels: SocialChannel[];
@@ -8,6 +9,7 @@ interface ChannelSelectorProps {
   loading: boolean;
   onChange: (uids: string[]) => void;
   onRefresh: () => void;
+  onOpenAccounts?: () => void;
 }
 
 export function ChannelSelector({
@@ -16,6 +18,7 @@ export function ChannelSelector({
   loading,
   onChange,
   onRefresh,
+  onOpenAccounts,
 }: ChannelSelectorProps) {
   const [platformFilter, setPlatformFilter] = useState<string>("all");
 
@@ -110,8 +113,30 @@ export function ChannelSelector({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="muted" style={{ padding: "12px 0" }}>
-          Chưa có kênh nào. Hãy quét hoặc thêm kênh trong tab <strong>Quản Lý Tài Khoản</strong> của Threads Studio.
+        <div
+          className="muted"
+          style={{
+            padding: "16px 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            borderRadius: 10,
+            border: "1px dashed var(--border)",
+            background: "var(--bg-input)",
+          }}
+        >
+          <span>
+            Chưa có kênh nào trong nhóm này. Hãy quét từ Browser Profile hoặc thêm kênh trong trang{" "}
+            <strong>Tài Khoản &amp; Profile</strong>.
+          </span>
+          {onOpenAccounts && (
+            <button type="button" className="btn btn-sm btn-primary" onClick={onOpenAccounts}>
+              <Users size={13} />
+              Mở Tài Khoản &amp; Profile
+            </button>
+          )}
         </div>
       ) : (
         <div className="channel-grid">
@@ -132,9 +157,15 @@ export function ChannelSelector({
                 }`}
                 onClick={() => ch.supported && toggleOne(ch.uid)}
               >
-                <div style={{ paddingTop: 2, color: isSelected ? "var(--accent)" : "var(--text-dim)" }}>
+                <div style={{ paddingTop: 6, color: isSelected ? "var(--accent)" : "var(--text-dim)" }}>
                   {isSelected ? <CheckSquare size={17} /> : <Square size={17} />}
                 </div>
+                <ChannelAvatar
+                  name={ch.display_name}
+                  avatarUrl={ch.avatar_url}
+                  platform={ch.platform}
+                  size={34}
+                />
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 3, flexWrap: "wrap" }}>
                     <span className={`platform-tag ${platformClass(ch.platform)}`}>

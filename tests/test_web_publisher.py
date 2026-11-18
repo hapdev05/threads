@@ -160,6 +160,7 @@ class TestWebPublisherAPI(AioHTTPTestCase):
         self.upload_store = UploadStore(
             upload_dir=root / "web_uploads",
             output_dir=self.output_dir,
+            thumbnail_dir=root / "web_thumbnails",
         )
 
         self._call_count = 0
@@ -230,6 +231,7 @@ class TestWebPublisherAPI(AioHTTPTestCase):
         )
 
     async def tearDownAsync(self) -> None:
+        await super().tearDownAsync()
         self._tmp.cleanup()
 
     async def test_full_upload_publish_and_retry_flow(self) -> None:
@@ -499,6 +501,1285 @@ class TestWebPublisherAPI(AioHTTPTestCase):
         ch_resp2 = await self.client.get("/api/channels")
         ch_by_plat2 = {c["platform"]: c for c in (await ch_resp2.json())["channels"]}
         self.assertFalse(ch_by_plat2["youtube"]["quota_exhausted"])
+
+    async def test_threads_output_thumbnails_ordering_filtering_and_contain_publish(self) -> None:
+        import json
+        import urllib.parse
+        from PIL import Image
+
+        job_dir = self.output_dir / "threads-thumb-demo"
+        cache_dir = job_dir / "media-cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 256)
+
+        avatar_img = cache_dir / "root_avatar_1.jpg"
+        post_img = cache_dir / "root_img_0.jpg"
+        cmt1_img = cache_dir / "cmt_01_img_0.jpg"
+        cmt2_img = cache_dir / "cmt_02_img_0.jpg"
+
+        Image.new("RGB", (150, 150), (10, 10, 10)).save(avatar_img, format="JPEG")
+        Image.new("RGB", (800, 500), (200, 40, 40)).save(post_img, format="JPEG")
+        Image.new("RGB", (600, 600), (40, 200, 40)).save(cmt1_img, format="JPEG")
+        Image.new("RGB", (400, 400), (40, 40, 200)).save(cmt2_img, format="JPEG")
+
+        # Put comment first in JSON order to verify root post still sorts first, and disabled comment is filtered out
+        reviewed_segments = [
+            {
+                "seg_id": "cmt_01",
+                "is_root_post": False,
+                "username": "commenter_ok",
+                "enabled": True,
+                "image_locals": [str(cmt1_img)],
+            },
+            {
+                "seg_id": "cmt_02",
+                "is_root_post": False,
+                "username": "commenter_disabled",
+                "enabled": False,
+                "image_locals": [str(cmt2_img)],
+            },
+            {
+                "seg_id": "root",
+                "is_root_post": True,
+                "username": "author_root",
+                "enabled": True,
+                "avatar_local": str(avatar_img),
+                "image_locals": [str(avatar_img), str(post_img)],
+            },
+        ]
+        (job_dir / "content-reviewed.json").write_text(
+            json.dumps(reviewed_segments, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        # 1. List thumbnails -> root post image first, enabled comment second, disabled & avatar excluded
+        resp = await self.client.get("/api/outputs/thumbnails?source_id=threads-thumb-demo/clip.mp4")
+        self.assertEqual(resp.status, 200)
+        thumbs = (await resp.json())["thumbnails"]
+        self.assertEqual(len(thumbs), 2)
+        self.assertEqual(thumbs[0]["source_kind"], "post")
+        self.assertEqual(thumbs[0]["filename"], "root_img_0.jpg")
+        self.assertEqual(thumbs[1]["source_kind"], "comment")
+        self.assertEqual(thumbs[1]["filename"], "cmt_01_img_0.jpg")
+
+        # 2. Preview endpoint serves original image and blocks traversal
+        thumb_id = thumbs[0]["thumbnail_id"]
+        prev_resp = await self.client.get(
+            f"/api/thumbnails/preview?thumbnail_id={urllib.parse.quote(thumb_id, safe='')}"
+        )
+        self.assertEqual(prev_resp.status, 200)
+        self.assertGreater(len(await prev_resp.read()), 100)
+
+        trav_resp = await self.client.get(
+            f"/api/thumbnails/preview?thumbnail_id={urllib.parse.quote('out:../channels.json', safe='')}"
+        )
+        self.assertEqual(trav_resp.status, 404)
+
+        # 3. Publish using post image -> contained 9:16 (1080x1920) JPEG sent to uploader & survives retry
+        pub_resp = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "threads-thumb-demo/clip.mp4",
+                "channel_uids": [self.yt_ch.uid, self.tt_ch.uid],
+                "title": "Contain Thumb Demo",
+                "visibility": "PUBLIC",
+                "thumbnail_id": thumb_id,
+                "dry_run": True,
+            },
+        )
+        self.assertEqual(pub_resp.status, 202)
+        job_id = (await pub_resp.json())["job"]["id"]
+
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r = await self.client.get(f"/api/jobs/{job_id}")
+            job_data = (await r.json())["job"]
+            if job_data["status"] in ("completed", "partial", "failed"):
+                break
+
+        self.assertEqual(job_data["status"], "partial")
+        self.assertIsNotNone(self._last_thumbnail_path)
+        self.assertLess(Path(self._last_thumbnail_path).stat().st_size, 2 * 1024 * 1024)
+        with Image.open(self._last_thumbnail_path) as padded_im:
+            self.assertEqual(padded_im.size, (1080, 1920))
+
+        # 4. Simulate restart cleared paths & retry failed TikTok channel -> thumbnail path resolves again
+        self.job_manager._jobs[job_id].video_path = ""
+        self.job_manager._jobs[job_id].thumbnail_path = None
+        self._last_thumbnail_path = None
+        retry_resp = await self.client.post(f"/api/jobs/{job_id}/retry")
+        self.assertEqual(retry_resp.status, 202)
+        retry_id = (await retry_resp.json())["job"]["id"]
+
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r = await self.client.get(f"/api/jobs/{retry_id}")
+            if (await r.json())["job"]["status"] == "completed":
+                break
+
+        self.assertIsNotNone(self._last_thumbnail_path)
+        with Image.open(self._last_thumbnail_path) as retry_im:
+            self.assertEqual(retry_im.size, (1080, 1920))
+
+
+class TestPublisherThumbnailNote(unittest.TestCase):
+    def test_youtube_thumbnail_note_surfaces_in_channel_detail_and_log(self) -> None:
+        from unittest.mock import patch
+        from threadstudio.services.publisher import PublishRequest, publish_to_channels
+
+        class _DummyProvider:
+            def run_in_session(self, _profile_id, task, **_kwargs):
+                return task(None)
+
+        class _DummyPostConfig:
+            def __init__(self, **_kwargs):
+                pass
+
+        def _fake_multi(_ctx, _cfg):
+            return {
+                "youtube": {
+                    "ok": True,
+                    "result": {
+                        "video_link": "https://youtube.com/shorts/demo123",
+                        "visibility": "PRIVATE",
+                        "thumbnail_applied": False,
+                        "thumbnail_note": "Kênh chưa xác minh SĐT để bật Custom Thumbnail",
+                    },
+                },
+                "tiktok": {
+                    "ok": True,
+                    "result": {"visibility": "ONLY_YOU"},
+                },
+            }
+
+        yt_ch = SocialChannel(
+            platform="youtube",
+            account_id="UC_NOTE",
+            display_name="Prompt Box",
+            profile_id="prof-1",
+            provider_id="camoufox",
+        )
+        tt_ch = SocialChannel(
+            platform="tiktok",
+            account_id="tt_note",
+            display_name="TT Channel",
+            profile_id="prof-1",
+            provider_id="camoufox",
+        )
+        logs: list[str] = []
+        req = PublishRequest(video_path="clip.mp4", title="Demo", visibility="PRIVATE")
+
+        with (
+            patch("threadstudio.services.publisher.get_provider", return_value=_DummyProvider()),
+            patch("threadstudio.services.publisher._import_multi_uploader", return_value=(_DummyPostConfig, _fake_multi)),
+        ):
+            results = publish_to_channels([yt_ch, tt_ch], req, on_log=logs.append)
+
+        by_plat = {r.channel.platform: r for r in results}
+        self.assertTrue(by_plat["youtube"].ok)
+        self.assertIn("⚠ Kênh chưa xác minh SĐT để bật Custom Thumbnail", by_plat["youtube"].detail)
+        self.assertTrue(by_plat["tiktok"].ok)
+        self.assertEqual(by_plat["tiktok"].detail, "Thành công (ONLY_YOU)")
+        self.assertTrue(any("Prompt Box" in line and "xác minh SĐT" in line for line in logs))
+
+
+class TestProxyNormalizationAndMasking(unittest.TestCase):
+    def test_mmo_four_part_and_url_proxy_formats(self) -> None:
+        from threadstudio.services.camoufox_provider import (
+            mask_proxy_label,
+            normalize_proxy_string,
+            parse_proxy_url,
+        )
+
+        # 4-part MMO proxy format: host:port:user:pass
+        parsed = parse_proxy_url("103.10.20.30:8080:acc01:s3cr3tPass")
+        self.assertEqual(
+            parsed,
+            {
+                "server": "http://103.10.20.30:8080",
+                "username": "acc01",
+                "password": "s3cr3tPass",
+            },
+        )
+        masked = mask_proxy_label("103.10.20.30:8080:acc01:s3cr3tPass")
+        self.assertEqual(masked, "http://acc01:••••@103.10.20.30:8080")
+        self.assertNotIn("s3cr3tPass", masked)
+
+        # Standard socks5 URL format
+        norm_socks = normalize_proxy_string("socks5://myuser:pw123@1.2.3.4:1080")
+        self.assertEqual(norm_socks, "socks5://myuser:pw123@1.2.3.4:1080")
+        self.assertEqual(mask_proxy_label(norm_socks), "socks5://myuser:••••@1.2.3.4:1080")
+
+        # Direct / empty
+        self.assertIsNone(parse_proxy_url(""))
+        self.assertEqual(mask_proxy_label("direct"), "Direct")
+
+        # Invalid proxy raises ValueError
+        with self.assertRaises(ValueError):
+            parse_proxy_url("not-a-valid-proxy")
+
+
+class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
+    async def get_application(self):
+        import os
+        from threadstudio.services.browser_provider import BrowserProfile, resolve_browser_headless
+        from threadstudio.services.camoufox_provider import mask_proxy_label, normalize_proxy_string
+        from threadstudio.services.channel_store import now_iso
+        from threadstudio.services.donut_client import DonutPlanRequiredError
+        from threadstudio.web.account_manager import AccountManager
+
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self._old_bh = os.environ.get("BROWSER_HEADLESS")
+        os.environ["BROWSER_HEADLESS"] = "true"
+
+        self.settings_file = root / "settings.json"
+        self.settings = AppSettings(
+            output_root=str(root / "output"),
+            browser_provider="camoufox",
+            donut_api_host="http://127.0.0.1:10108",
+        )
+
+        self.channel_store = ChannelStore(path=root / "channels.json")
+        # Seed an existing channel currently on 24h quota cooldown
+        self.existing_yt = SocialChannel(
+            platform="youtube",
+            account_id="UC_QUOTA_KEEP",
+            display_name="Old Name",
+            profile_id="cam-1",
+            provider_id="camoufox",
+            handle="@keepquota",
+            extra={"quota_exhausted_at": now_iso()},
+        )
+        self.channel_store.upsert(self.existing_yt)
+
+        class _FakePage:
+            def __init__(self, log_list: list[str]) -> None:
+                self._logs = log_list
+
+            def goto(self, url: str, **_kwargs) -> None:
+                self._logs.append(url)
+
+        class _FakeContext:
+            def __init__(self, log_list: list[str]) -> None:
+                self.pages = [_FakePage(log_list)]
+
+            def new_page(self):
+                return self.pages[0]
+
+        class _FakeCamoufoxProvider:
+            provider_id = "camoufox"
+            display_name = "Camoufox (Playwright Native)"
+            supports_profile_crud = True
+
+            def __init__(self) -> None:
+                self.start_calls: list[tuple[str, bool]] = []
+                self.visited_urls: list[str] = []
+                self.kill_all_called = False
+                self._profiles: dict[str, BrowserProfile] = {
+                    "cam-1": BrowserProfile(
+                        id="cam-1",
+                        name="Alpha Cam",
+                        provider_id="camoufox",
+                        is_running=False,
+                        proxy_label="Direct",
+                        os_name="macos",
+                    )
+                }
+
+            def list_profiles(self) -> list[BrowserProfile]:
+                return sorted(self._profiles.values(), key=lambda p: p.name.lower())
+
+            def create_profile(self, name: str, *, proxy: str = "", os_name: str = "macos") -> BrowserProfile:
+                norm_proxy = normalize_proxy_string(proxy) if proxy.strip() else ""
+                pid = f"cam-{len(self._profiles) + 1}"
+                prof = BrowserProfile(
+                    id=pid,
+                    name=name.strip(),
+                    provider_id="camoufox",
+                    is_running=False,
+                    proxy_label=mask_proxy_label(norm_proxy),
+                    os_name=os_name,
+                )
+                self._profiles[pid] = prof
+                return prof
+
+            def delete_profile(self, profile_id: str) -> None:
+                prof = self._profiles.get(profile_id)
+                if prof and prof.is_running:
+                    raise RuntimeError("Hãy Kill profile trước khi xóa.")
+                self._profiles.pop(profile_id, None)
+
+            def start_profile(self, profile_id: str, *, headless: bool | None = None) -> None:
+                if profile_id not in self._profiles:
+                    raise KeyError(profile_id)
+                resolved = resolve_browser_headless(default=False) if headless is None else headless
+                self.start_calls.append((profile_id, resolved))
+                self._profiles[profile_id].is_running = True
+
+            def kill_profile(self, profile_id: str) -> None:
+                if profile_id in self._profiles:
+                    self._profiles[profile_id].is_running = False
+
+            def kill_all(self) -> None:
+                self.kill_all_called = True
+                for p in self._profiles.values():
+                    p.is_running = False
+
+            def run_in_session(self, profile_id: str, task, *, auto_start: bool = True, headless: bool | None = None):
+                if auto_start and not self._profiles[profile_id].is_running:
+                    self.start_profile(profile_id, headless=headless)
+                return task(_FakeContext(self.visited_urls))
+
+        class _FakeDonutProvider:
+            provider_id = "donut"
+            display_name = "Donut Browser (CDP)"
+            supports_profile_crud = False
+
+            def list_profiles(self) -> list[BrowserProfile]:
+                return [
+                    BrowserProfile(
+                        id="donut-free-1",
+                        name="Donut Free Profile",
+                        provider_id="donut",
+                        is_running=False,
+                        proxy_label="socks5://9.9.9.9:1080",
+                        os_name="windows",
+                    )
+                ]
+
+            def start_profile(self, profile_id: str, *, headless: bool | None = None) -> None:
+                raise DonutPlanRequiredError(f"Gói Free không hỗ trợ bật {profile_id} qua API (402).")
+
+            def kill_profile(self, profile_id: str) -> None:
+                raise DonutPlanRequiredError("HTTP 402")
+
+            def run_in_session(self, profile_id: str, task, **_kwargs):
+                return task(_FakeContext([]))
+
+        self.fake_cam = _FakeCamoufoxProvider()
+        self.fake_donut = _FakeDonutProvider()
+
+        def fake_scan(_prov, prof: BrowserProfile, platforms: tuple[str, ...]):
+            found: list[SocialChannel] = []
+            if "youtube" in platforms and prof.id == "cam-1":
+                found.append(
+                    SocialChannel(
+                        platform="youtube",
+                        account_id="UC_QUOTA_KEEP",
+                        display_name="Updated Alpha YT",
+                        handle="@keepquota",
+                        avatar_url="https://example.com/a.jpg",
+                        profile_id=prof.id,
+                        provider_id=prof.provider_id,
+                        extra={"subscribers": "15.2K subscribers", "channel_url": "https://youtube.com/channel/UC_QUOTA_KEEP"},
+                    )
+                )
+            if "tiktok" in platforms:
+                found.append(
+                    SocialChannel(
+                        platform="tiktok",
+                        account_id=f"tt_{prof.id}",
+                        display_name=f"TikTok {prof.name}",
+                        handle=f"@tt_{prof.id}",
+                        profile_id=prof.id,
+                        provider_id=prof.provider_id,
+                        extra={"followers_count": "42K", "likes_count": "210K"},
+                    )
+                )
+            return found, []
+
+        self.job_manager = JobManager(store_path=root / "web_jobs.json", max_concurrent_jobs=1)
+        self.acct_manager = AccountManager(
+            self.settings,
+            settings_path=self.settings_file,
+            providers_map={"camoufox": self.fake_cam, "donut": self.fake_donut},
+            scan_profile_fn=fake_scan,
+        )
+
+        dist_dir = root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        (dist_dir / "index.html").write_text("<html><body>Portal</body></html>", encoding="utf-8")
+
+        return create_app(
+            settings=self.settings,
+            channel_store=self.channel_store,
+            upload_store=UploadStore(
+                upload_dir=root / "uploads",
+                output_dir=root / "output",
+                thumbnail_dir=root / "thumbs",
+            ),
+            job_manager=self.job_manager,
+            generation_manager=GenerationManager(self.settings, emit_event=self.job_manager.emit_event),
+            account_manager=self.acct_manager,
+            dist_dir=dist_dir,
+            register_default_providers=False,
+        )
+
+    async def tearDownAsync(self) -> None:
+        import os
+
+        if self._old_bh is None:
+            os.environ.pop("BROWSER_HEADLESS", None)
+        else:
+            os.environ["BROWSER_HEADLESS"] = self._old_bh
+        self._tmp.cleanup()
+
+    async def test_profiles_crud_env_headless_donut_402_and_scan_preserves_quota(self) -> None:
+        import os
+
+        # 1. Settings endpoint reflects .env BROWSER_HEADLESS=true
+        s_resp = await self.client.get("/api/accounts/settings")
+        self.assertEqual(s_resp.status, 200)
+        s_data = await s_resp.json()
+        self.assertEqual(s_data["browser_provider"], "camoufox")
+        self.assertTrue(s_data["browser_headless"])
+
+        # 2. Create Camoufox profile with MMO proxy -> password masked in API response
+        c_resp = await self.client.post(
+            "/api/profiles",
+            json={
+                "name": "Beta Cam",
+                "proxy": "103.55.66.77:8080:myuser:TopSecret99",
+                "os_name": "windows",
+            },
+        )
+        self.assertEqual(c_resp.status, 201)
+        prof_beta = (await c_resp.json())["profile"]
+        self.assertEqual(prof_beta["proxy_label"], "http://myuser:••••@103.55.66.77:8080")
+        self.assertNotIn("TopSecret99", prof_beta["proxy_label"])
+        self.assertTrue(prof_beta["has_proxy"])
+
+        # 3. Start profile with open_url respects BROWSER_HEADLESS from env (True, then False)
+        start1 = await self.client.post(
+            f"/api/profiles/{prof_beta['id']}/start",
+            json={"open_url": "https://studio.youtube.com"},
+        )
+        self.assertEqual(start1.status, 200)
+        self.assertTrue((await start1.json())["browser_headless"])
+        self.assertEqual(self.fake_cam.start_calls[-1], (prof_beta["id"], True))
+        self.assertIn("https://studio.youtube.com", self.fake_cam.visited_urls)
+
+        # Unsafe URL scheme rejected
+        bad_url = await self.client.post(
+            f"/api/profiles/{prof_beta['id']}/start",
+            json={"open_url": "javascript:alert(1)"},
+        )
+        self.assertEqual(bad_url.status, 400)
+
+        # Switch BROWSER_HEADLESS=false -> Threads login uses headless=False
+        os.environ["BROWSER_HEADLESS"] = "false"
+        th_resp = await self.client.post("/api/profiles/threads-login")
+        self.assertEqual(th_resp.status, 200)
+        th_data = await th_resp.json()
+        self.assertFalse(th_data["browser_headless"])
+        self.assertEqual(th_data["profile"]["name"], "threads")
+        self.assertTrue(th_data["profile"]["is_threads_profile"])
+        self.assertEqual(self.fake_cam.start_calls[-1][1], False)
+        self.assertIn("https://www.threads.com/login", self.fake_cam.visited_urls)
+
+        # 4. Cannot delete running profile until killed; delete with delete_channels=1 removes linked channels
+        man_ch_resp = await self.client.post(
+            "/api/channels",
+            json={
+                "platform": "tiktok",
+                "provider_id": "camoufox",
+                "profile_id": prof_beta["id"],
+                "account_id": "beta_creator",
+                "display_name": "Beta Creator",
+                "handle": "beta_creator",
+            },
+        )
+        self.assertEqual(man_ch_resp.status, 201)
+        self.assertEqual((await man_ch_resp.json())["channel"]["handle"], "@beta_creator")
+
+        del_running = await self.client.delete(f"/api/profiles/{prof_beta['id']}")
+        self.assertEqual(del_running.status, 400)
+
+        kill_resp = await self.client.post(f"/api/profiles/{prof_beta['id']}/kill")
+        self.assertEqual(kill_resp.status, 200)
+
+        del_ok = await self.client.delete(f"/api/profiles/{prof_beta['id']}?delete_channels=1")
+        self.assertEqual(del_ok.status, 200)
+        self.assertEqual((await del_ok.json())["removed_channels"], 1)
+
+        # 5. Concurrent channel scan updates channels AND preserves existing 24h quota_exhausted_at!
+        scan_resp = await self.client.post(
+            "/api/channels/scan",
+            json={
+                "provider_id": "camoufox",
+                "profile_ids": ["cam-1"],
+                "platforms": ["youtube", "tiktok"],
+                "concurrency": 2,
+            },
+        )
+        self.assertEqual(scan_resp.status, 202)
+
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            st = (await (await self.client.get("/api/channels/scan")).json())["scan"]
+            if not st["scanning"]:
+                break
+
+        self.assertEqual(st["completed_profiles"], 1)
+        self.assertEqual(st["found_count"], 2)
+
+        ch_list = (await (await self.client.get("/api/channels")).json())["channels"]
+        by_uid = {c["uid"]: c for c in ch_list}
+        self.assertEqual(by_uid["youtube:UC_QUOTA_KEEP"]["display_name"], "Updated Alpha YT")
+        self.assertEqual(by_uid["youtube:UC_QUOTA_KEEP"]["extra"]["subscribers"], "15.2K subscribers")
+        # Crucial regression check: quota_exhausted must still be True after re-scan!
+        self.assertTrue(by_uid["youtube:UC_QUOTA_KEEP"]["quota_exhausted"])
+        self.assertIn("tiktok:tt_cam-1", by_uid)
+
+        # Clear 24h quota manually via endpoint
+        clr_resp = await self.client.post("/api/channels/youtube:UC_QUOTA_KEEP/clear-quota")
+        self.assertEqual(clr_resp.status, 200)
+        self.assertFalse((await clr_resp.json())["channel"]["quota_exhausted"])
+
+        # Bulk delete
+        bulk_resp = await self.client.post(
+            "/api/channels/bulk-delete",
+            json={"uids": ["tiktok:tt_cam-1"]},
+        )
+        self.assertEqual(bulk_resp.status, 200)
+        self.assertEqual((await bulk_resp.json())["removed"], 1)
+
+        # 6. Switch to Donut Browser, save masked API key, and verify HTTP 402 DonutPlanRequiredError
+        put_donut = await self.client.put(
+            "/api/accounts/settings",
+            json={
+                "browser_provider": "donut",
+                "donut_api_host": "http://127.0.0.1:10108",
+                "donut_api_key": "donut_bearer_secret_xyz9",
+            },
+        )
+        self.assertEqual(put_donut.status, 200)
+        put_data = await put_donut.json()
+        self.assertEqual(put_data["settings"]["browser_provider"], "donut")
+        self.assertTrue(put_data["settings"]["has_donut_api_key"])
+        self.assertEqual(put_data["settings"]["donut_api_key_masked"], "••••xyz9")
+        self.assertEqual(len(put_data["profiles_snapshot"]["profiles"]), 1)
+        # Cross-provider cache still remembers Camoufox profile name 'Alpha Cam'!
+        self.assertIn("camoufox:cam-1", put_data["profiles_snapshot"]["all_profile_names"])
+
+        donut_start = await self.client.post("/api/profiles/donut-free-1/start")
+        self.assertEqual(donut_start.status, 402)
+        donut_err = await donut_start.json()
+        self.assertEqual(donut_err["error_code"], "donut_plan_required")
+
+
+class TestRootOrderingAndNormalizerLayers(unittest.TestCase):
+    def test_scraper_resolves_true_root_post_first_and_excludes_related_threads(self) -> None:
+        from threadstudio.scrapers.threads_scraper import _select_comments, resolve_root_and_replies
+
+        # Simulate bug scenario: XHR arrives first with a low-like comment, while SSR contains
+        # `containing_thread` [root_post, target_reply] plus an unrelated viral post in `related_threads`.
+        xhr_early_comment = {
+            "data": {
+                "reply_threads": [
+                    {
+                        "thread_items": [
+                            {
+                                "post": {
+                                    "pk": "pk_cmt_early",
+                                    "code": "CMT_EARLY",
+                                    "user": {"username": "vanvo201"},
+                                    "caption": {"text": "Vùng cầu Thuận Phước năng lượng rất xấu"},
+                                    "like_count": 8,
+                                    "text_post_app_info": {
+                                        "is_reply": True,
+                                        "reply_to_author": {"username": "tibi.reviewhomestay"},
+                                    },
+                                }
+                            },
+                            {
+                                "post": {
+                                    "pk": "pk_cmt_2",
+                                    "code": "CMT_2",
+                                    "user": {"username": "matrot.blend"},
+                                    "caption": {"text": "Đà Nẵng được trấn bằng tứ linh Long Lân Quy Phụng"},
+                                    "like_count": 207,
+                                    "text_post_app_info": {
+                                        "is_reply": True,
+                                        "reply_to_author": {"username": "tibi.reviewhomestay"},
+                                    },
+                                }
+                            },
+                        ]
+                    }
+                ]
+            }
+        }
+
+        ssr_main_and_related = {
+            "data": {
+                "containing_thread": {
+                    "thread_items": [
+                        {
+                            "post": {
+                                "pk": "pk_true_root",
+                                "code": "ROOT_DN",
+                                "user": {"username": "tibi.reviewhomestay"},
+                                "caption": {"text": "Ở Đà Nẵng có truyền thuyết đô thị nào không mọi người ơi?"},
+                                "like_count": 502,
+                                "text_post_app_info": {
+                                    "is_reply": False,
+                                    "reply_to_author": None,
+                                    "direct_reply_count": 77,
+                                },
+                            }
+                        },
+                        {
+                            "post": {
+                                "pk": "pk_cmt_early",
+                                "code": "CMT_EARLY",
+                                "user": {"username": "vanvo201"},
+                                "caption": {"text": "Vùng cầu Thuận Phước năng lượng rất xấu"},
+                                "like_count": 8,
+                                "text_post_app_info": {
+                                    "is_reply": True,
+                                    "reply_to_author": {"username": "tibi.reviewhomestay"},
+                                },
+                            }
+                        },
+                    ]
+                },
+                "related_threads": [
+                    {
+                        "thread_items": [
+                            {
+                                "post": {
+                                    "pk": "pk_unrelated_viral",
+                                    "code": "UNRELATED_999",
+                                    "user": {"username": "tiemsicame_2nd"},
+                                    "caption": {"text": "Bài viết liên quan 1007 tim không thuộc thread này"},
+                                    "like_count": 1007,
+                                    "text_post_app_info": {"is_reply": False, "reply_to_author": None},
+                                }
+                            }
+                        ]
+                    }
+                ],
+                "other_feed_post": {
+                    "post": {
+                        "pk": "pk_standalone_other",
+                        "code": "OTHER_111",
+                        "user": {"username": "stranger_root"},
+                        "caption": {"text": "Một bài gốc độc lập khác bị lọt vào JSON"},
+                        "like_count": 900,
+                        "text_post_app_info": {"is_reply": False, "reply_to_author": None},
+                    }
+                },
+            }
+        }
+
+        # Even if the user shared a link pointing to the comment `CMT_EARLY`, root must be `tibi.reviewhomestay`!
+        root, replies = resolve_root_and_replies(
+            [ssr_main_and_related],
+            [xhr_early_comment],
+            final_url="https://www.threads.com/@vanvo201/post/CMT_EARLY",
+            original_url="https://www.threads.com/share/_tFLVoPdj",
+        )
+        self.assertEqual(root["username"], "tibi.reviewhomestay")
+        self.assertEqual(root["code"], "ROOT_DN")
+
+        selected = _select_comments(root, replies, comment_mode="top_likes_no_author", max_comments=8)
+        usernames = [c["username"] for c in selected]
+        self.assertEqual(usernames, ["matrot.blend", "vanvo201"])
+        self.assertNotIn("tiemsicame_2nd", usernames)
+        self.assertNotIn("stranger_root", usernames)
+        self.assertNotIn("tibi.reviewhomestay", usernames)
+
+    def test_video_job_enabled_segments_always_puts_root_first(self) -> None:
+        job = VideoJob(
+            segments=[
+                SegmentItem(seg_id="cmt_01", is_root_post=False, username="c1", raw_text="Comment 1", spoken_text="Comment 1"),
+                SegmentItem(seg_id="root", is_root_post=True, username="author", raw_text="Post gốc", spoken_text="Post gốc"),
+                SegmentItem(seg_id="cmt_02", is_root_post=False, username="c2", raw_text="Comment 2", spoken_text="Comment 2"),
+            ]
+        )
+        ordered = job.enabled_segments
+        self.assertEqual([s.seg_id for s in ordered], ["root", "cmt_01", "cmt_02"])
+        self.assertTrue(ordered[0].is_root_post)
+
+    def test_normalizer_independent_offline_and_ai_flags(self) -> None:
+        from unittest.mock import patch
+        from threadstudio.ai.text_normalizer import normalize_segments_batch
+
+        # 1. Both disabled -> keeps abbreviations untouched, only strips raw URLs
+        s_none = [SegmentItem(seg_id="root", is_root_post=True, username="u", raw_text="mình ko tìm đc https://x.com")]
+        events_none: list[tuple[str, str, str]] = []
+        normalize_segments_batch(
+            s_none,
+            use_offline=False,
+            use_ai=False,
+            on_step_event=lambda k, st, d: events_none.append((k, st, d)),
+        )
+        self.assertEqual(s_none[0].spoken_text, "mình ko tìm đc")
+        self.assertIn(("offline_norm", "skipped", "Đã tắt"), events_none)
+        self.assertIn(("ai_norm", "skipped", "Đã tắt"), events_none)
+
+        # 2. Offline only -> expands teencode deterministically without calling Gemini
+        s_off = [SegmentItem(seg_id="root", is_root_post=True, username="u", raw_text="mình ko tìm đc")]
+        normalize_segments_batch(s_off, gemini_api_key="fake_key", use_offline=True, use_ai=False)
+        self.assertEqual(s_off[0].spoken_text, "mình không tìm được.")
+
+        # 3. AI only -> skips offline dictionary and uses Gemini JSON output
+        s_ai = [SegmentItem(seg_id="root", is_root_post=True, username="u", raw_text="mình ko tìm đc")]
+        with patch(
+            "threadstudio.ai.text_normalizer.generate_gemini_json",
+            return_value={"root": "Mình chẳng tìm được câu nào cả."},
+        ):
+            normalize_segments_batch(s_ai, gemini_api_key="fake_key", use_offline=False, use_ai=True)
+        self.assertEqual(s_ai[0].spoken_text, "Mình chẳng tìm được câu nào cả.")
+
+        # 4. AI error -> falls back cleanly AND emits 'warning' status (never misleading 'done' green check)
+        s_warn = [SegmentItem(seg_id="root", is_root_post=True, username="u", raw_text="mình ko tìm đc")]
+        warn_events: list[tuple[str, str, str]] = []
+        with patch(
+            "threadstudio.ai.text_normalizer.generate_gemini_json",
+            side_effect=RuntimeError("HTTP 503 Service Unavailable"),
+        ):
+            normalize_segments_batch(
+                s_warn,
+                gemini_api_key="fake_key",
+                use_offline=True,
+                use_ai=True,
+                on_step_event=lambda k, st, d: warn_events.append((k, st, d)),
+            )
+        self.assertEqual(s_warn[0].spoken_text, "mình không tìm được.")
+        ai_statuses = [st for k, st, _ in warn_events if k == "ai_norm"]
+        self.assertIn("warning", ai_statuses)
+        self.assertNotIn("done", ai_statuses)
+
+
+class TestGenerationPipelineMetadataAndStepsAPI(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.output_dir = root / "output"
+        self.upload_store = UploadStore(
+            upload_dir=root / "web_uploads",
+            output_dir=self.output_dir,
+            thumbnail_dir=root / "web_thumbnails",
+        )
+        self.channel_store = ChannelStore(path=root / "channels.json")
+        self.job_manager = JobManager(store_path=root / "web_jobs.json", max_concurrent_jobs=1)
+        self.settings = AppSettings(
+            output_root=str(self.output_dir),
+            gemini_api_key="test-gemini-key-123",
+            gemini_model="gemini-2.5-flash",
+        )
+        self.gen_manager = GenerationManager(self.settings, emit_event=self.job_manager.emit_event)
+        dist_dir = root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        (dist_dir / "index.html").write_text("<html>Portal</html>", encoding="utf-8")
+
+        return create_app(
+            settings=self.settings,
+            channel_store=self.channel_store,
+            upload_store=self.upload_store,
+            job_manager=self.job_manager,
+            generation_manager=self.gen_manager,
+            dist_dir=dist_dir,
+            register_default_providers=False,
+        )
+
+    async def tearDownAsync(self) -> None:
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    async def test_auto_pipeline_steps_high_ctr_sidecar_and_on_demand_regenerate(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        # Health endpoint exposes ai_configured=True
+        h_resp = await self.client.get("/api/health")
+        self.assertEqual(h_resp.status, 200)
+        self.assertTrue((await h_resp.json())["ai_configured"])
+
+        # Deliberately return comment before root from fake scraper to verify pipeline enforces root-first
+        def fake_scrape(_url, **_kwargs):
+            on_prog = _kwargs.get("on_progress")
+            if on_prog:
+                on_prog("Đang mở bài Threads...", 12.0)
+            return "da_nang_truyen_thuyet", [
+                SegmentItem(
+                    seg_id="cmt_01",
+                    is_root_post=False,
+                    username="commenter_top",
+                    raw_text="Cầu Rồng ko bao h ngập lun",
+                    spoken_text="Cầu Rồng ko bao h ngập lun",
+                    likes=210,
+                ),
+                SegmentItem(
+                    seg_id="root",
+                    is_root_post=True,
+                    username="author_dn",
+                    raw_text="Ở Đà Nẵng có truyền thuyết đô thị nào ko mn?",
+                    spoken_text="Ở Đà Nẵng có truyền thuyết đô thị nào ko mn?",
+                    likes=500,
+                ),
+            ]
+
+        gemini_prompts: list[str] = []
+
+        def fake_gemini_json(parts, **_kwargs):
+            txt = parts[0]["text"]
+            gemini_prompts.append(txt)
+            if "seg_id" in txt:
+                return {
+                    "root": "Ở Đà Nẵng có truyền thuyết đô thị nào không mọi người?",
+                    "cmt_01": "Cầu Rồng không bao giờ ngập luôn.",
+                }
+            return {
+                "title": "Bí ẩn truyền thuyết đô thị ở Đà Nẵng khiến dân mạng xôn xao",
+                "description": "Những câu chuyện truyền miệng kỳ lạ tại Đà Nẵng. Bạn đã từng nghe câu chuyện nào chưa?",
+                "keywords": ["#shorts", "threads", "danang", "truyenthuyet"],
+            }
+
+        def fake_tts(segments, audio_dir, **_kwargs):
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            on_prog = _kwargs.get("on_progress")
+            for idx, s in enumerate(segments):
+                wav = audio_dir / f"{idx:02d}_{s.seg_id}.wav"
+                wav.write_bytes(b"RIFFfakewav")
+                s.audio_wav_path = str(wav)
+                s.duration_sec = 2.0
+                s.start_sec = idx * 2.2
+                s.end_sec = (idx + 1) * 2.2
+                if on_prog:
+                    on_prog(idx + 1, len(segments))
+            return 4.4
+
+        rendered_segment_orders: list[list[str]] = []
+
+        def fake_compose(job, out_dir, **_kwargs):
+            on_prog = _kwargs.get("on_progress")
+            if on_prog:
+                on_prog("Đang xuất MP4 1080x1920...", 93.0)
+            rendered_segment_orders.append([s.seg_id for s in job.enabled_segments])
+            mp4 = out_dir / f"{job.title_slug}.mp4"
+            mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 256)
+            job.total_duration_sec = 4.4
+            job.output_mp4 = str(mp4)
+            return mp4
+
+        with (
+            patch("threadstudio.web.headless_pipeline.scrape_threads_url", side_effect=fake_scrape),
+            patch("threadstudio.ai.text_normalizer.generate_gemini_json", side_effect=fake_gemini_json),
+            patch("threadstudio.ai.metadata_generator.generate_gemini_json", side_effect=fake_gemini_json),
+            patch("threadstudio.tts.router.TTSRouter.synthesize_segments_parallel", side_effect=fake_tts),
+            patch("threadstudio.web.headless_pipeline.compose_final_video", side_effect=fake_compose),
+            patch("threadstudio.web.generation_manager.ensure_ffmpeg_in_path"),
+            patch("threadstudio.web.generation_manager.ensure_sample_assets"),
+        ):
+            gen_resp = await self.client.post(
+                "/api/generate",
+                json={
+                    "urls": ["https://www.threads.com/@author_dn/post/DN123"],
+                    "comment_mode": "top_likes_no_author",
+                    "max_comments": 8,
+                    "voice_speed": 1.25,
+                    "hide_username": False,
+                    "use_offline_normalizer": True,
+                    "use_ai_normalizer": True,
+                    "generate_high_ctr_metadata": True,
+                    "require_review": False,
+                },
+            )
+            self.assertEqual(gen_resp.status, 202)
+            created_job = (await gen_resp.json())["jobs"][0]
+            job_id = created_job["job_id"]
+            # Review step is omitted when require_review=False
+            step_keys = [st["key"] for st in created_job["steps"]]
+            self.assertEqual(step_keys, ["scrape", "offline_norm", "ai_norm", "metadata", "tts", "render"])
+
+            final_job = created_job
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                jr = await self.client.get(f"/api/generate/jobs/{job_id}")
+                final_job = (await jr.json())["job"]
+                if final_job["stage"] in ("completed", "failed"):
+                    break
+
+            self.assertEqual(final_job["stage"], "completed", msg=final_job.get("error_message"))
+            self.assertEqual(final_job["progress_pct"], 100.0)
+            self.assertTrue(all(st["status"] == "done" for st in final_job["steps"]))
+            self.assertGreaterEqual(len(final_job["logs"]), 5)
+            # Root post MUST be rendered first before comments!
+            self.assertEqual(rendered_segment_orders[0], ["root", "cmt_01"])
+            self.assertEqual([s["seg_id"] for s in final_job["segments"]], ["root", "cmt_01"])
+
+            # Verify sidecar JSON has High CTR metadata and status="pending"
+            vids_resp = await self.client.get("/api/generated-videos")
+            vids = (await vids_resp.json())["videos"]
+            self.assertEqual(len(vids), 1)
+            self.assertEqual(vids[0]["publish_status"], "pending")
+            self.assertEqual(vids[0]["title"], "Bí ẩn truyền thuyết đô thị ở Đà Nẵng khiến dân mạng xôn xao")
+            self.assertIn("danang", vids[0]["keywords"])
+            self.assertNotIn("#shorts", vids[0]["keywords"])
+            self.assertIn("shorts", vids[0]["keywords"])
+
+            # Now test on-demand Gemini Regenerate button (`POST /api/ai/generate-metadata`) with custom prompt
+            def fake_regen_gemini(parts, **_kwargs):
+                txt = parts[0]["text"]
+                self.assertIn("Giật tít hài hước kiểu GenZ", txt)
+                self.assertIn("POST_GOC", txt)
+                return {
+                    "title": "Đà Nẵng hệ tâm linh: Cầu Rồng gánh còng lưng mỗi mùa mưa bão",
+                    "description": "Nghe dân bản địa kể chuyện tâm linh Đà Nẵng mà cười xỉu. Còn truyền thuyết nào nữa không mấy ní?",
+                    "keywords": ["shorts", "threads", "danang", "genz"],
+                }
+
+            with patch("threadstudio.ai.metadata_generator.generate_gemini_json", side_effect=fake_regen_gemini):
+                regen_resp = await self.client.post(
+                    "/api/ai/generate-metadata",
+                    json={
+                        "source_type": "output",
+                        "source_id": vids[0]["video_rel_path"],
+                        "title": vids[0]["title"],
+                        "description": vids[0]["description"],
+                        "keywords": vids[0]["keywords"],
+                        "prompt": "Giật tít hài hước kiểu GenZ",
+                        "platforms": ["YouTube Shorts", "TikTok"],
+                    },
+                )
+                self.assertEqual(regen_resp.status, 200)
+                regen_meta = (await regen_resp.json())["metadata"]
+                self.assertEqual(
+                    regen_meta["title"],
+                    "Đà Nẵng hệ tâm linh: Cầu Rồng gánh còng lưng mỗi mùa mưa bão",
+                )
+                self.assertIn("genz", regen_meta["keywords"])
+
+            # Sidecar JSON on disk was also updated with the regenerated High-CTR metadata
+            vids_after = (await (await self.client.get("/api/generated-videos")).json())["videos"]
+            self.assertEqual(
+                vids_after[0]["title"],
+                "Đà Nẵng hệ tâm linh: Cầu Rồng gánh còng lưng mỗi mùa mưa bão",
+            )
+            sidecar_file = (self.output_dir / vids[0]["video_rel_path"]).with_suffix(".json")
+            sidecar_raw = json.loads(sidecar_file.read_text(encoding="utf-8"))
+            self.assertEqual(sidecar_raw["publish_status"], "pending")
+            self.assertIn("genz", sidecar_raw["keywords"])
+
+    async def test_checkpoint_resume_pause_cancel_delete_batch_and_persistence(self) -> None:
+        import threading
+        from unittest.mock import patch
+        from threadstudio.web.headless_pipeline import HeadlessPipelineManager
+
+        scrape_calls = 0
+        gemini_calls = 0
+        tts_attempts = 0
+
+        def fake_scrape(_url, **_kwargs):
+            nonlocal scrape_calls
+            scrape_calls += 1
+            return "mng_oi_em_13", [
+                SegmentItem(
+                    seg_id="root",
+                    is_root_post=True,
+                    username="ngeuytnih",
+                    raw_text="mng ơi em 13 tuổi cao m7",
+                    spoken_text="mng ơi em 13 tuổi cao m7",
+                ),
+                SegmentItem(
+                    seg_id="cmt_01",
+                    is_root_post=False,
+                    username="ban_tre",
+                    raw_text="quá đỉnh lun em ơi",
+                    spoken_text="quá đỉnh lun em ơi",
+                ),
+            ]
+
+        def fake_gemini(parts, **_kwargs):
+            nonlocal gemini_calls
+            gemini_calls += 1
+            txt = parts[0]["text"]
+            if "seg_id" in txt:
+                return {
+                    "root": "Mọi người ơi em mười ba tuổi cao một mét bảy.",
+                    "cmt_01": "Quá đỉnh luôn em ơi.",
+                }
+            return {
+                "title": "13 tuổi đã cao 1m7 khiến hội anh chị trầm trồ",
+                "description": "Chia sẻ bí quyết tăng chiều cao tuổi dậy thì.",
+                "keywords": ["shorts", "threads", "chieucao"],
+            }
+
+        def flaky_tts(segments, audio_dir, **_kwargs):
+            nonlocal tts_attempts
+            tts_attempts += 1
+            if tts_attempts == 1:
+                raise RuntimeError(
+                    "TTS Task failed: {'ret': '0', 'errmsg': 'success', 'data': {'tasks': [{'err_code': 40200011, 'err_msg': 'ExceededQPSQuota'}]}}"
+                )
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            for idx, s in enumerate(segments):
+                wav = audio_dir / f"{idx:02d}_{s.seg_id}.wav"
+                wav.write_bytes(b"RIFFfakewav")
+                s.audio_wav_path = str(wav)
+                s.duration_sec = 1.8
+                s.start_sec = idx * 2.0
+                s.end_sec = (idx + 1) * 2.0
+            return 4.0
+
+        def fake_compose(job, out_dir, **_kwargs):
+            mp4 = out_dir / f"{job.title_slug}.mp4"
+            mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 256)
+            job.total_duration_sec = 4.0
+            job.output_mp4 = str(mp4)
+            return mp4
+
+        with (
+            patch("threadstudio.web.headless_pipeline.scrape_threads_url", side_effect=fake_scrape),
+            patch("threadstudio.ai.text_normalizer.generate_gemini_json", side_effect=fake_gemini),
+            patch("threadstudio.ai.metadata_generator.generate_gemini_json", side_effect=fake_gemini),
+            patch("threadstudio.tts.router.TTSRouter.synthesize_segments_parallel", side_effect=flaky_tts),
+            patch("threadstudio.web.headless_pipeline.compose_final_video", side_effect=fake_compose),
+            patch("threadstudio.web.generation_manager.ensure_ffmpeg_in_path"),
+            patch("threadstudio.web.generation_manager.ensure_sample_assets"),
+        ):
+            # 1. Submit job -> fails on first TTS attempt with sanitized QPS Quota error
+            resp = await self.client.post(
+                "/api/generate",
+                json={"urls": ["https://www.threads.com/@ngeuytnih/post/Dfr4hdzEm9E"]},
+            )
+            self.assertEqual(resp.status, 202)
+            jid = (await resp.json())["jobs"][0]["job_id"]
+
+            failed_job = {}
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                failed_job = (await (await self.client.get(f"/api/generate/jobs/{jid}")).json())["job"]
+                if failed_job["stage"] in ("failed", "completed"):
+                    break
+
+            self.assertEqual(failed_job["stage"], "failed")
+            self.assertIn("QPS Quota", failed_job["error_message"])
+            self.assertNotIn("'ret': '0'", failed_job["error_message"])
+            step_map = {st["key"]: st["status"] for st in failed_job["steps"]}
+            self.assertEqual(step_map["scrape"], "done")
+            self.assertEqual(step_map["offline_norm"], "done")
+            self.assertEqual(step_map["ai_norm"], "done")
+            self.assertEqual(step_map["metadata"], "done")
+            self.assertEqual(step_map["tts"], "error")
+            self.assertEqual(scrape_calls, 1)
+            self.assertEqual(gemini_calls, 2)
+
+            # 2. Resume from checkpoint (`from_scratch=False`) -> MUST skip scrape & Gemini, run only TTS + Render!
+            res_resp = await self.client.post(
+                f"/api/generate/jobs/{jid}/resume",
+                json={"from_scratch": False},
+            )
+            self.assertEqual(res_resp.status, 200)
+
+            resumed_job = {}
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                resumed_job = (await (await self.client.get(f"/api/generate/jobs/{jid}")).json())["job"]
+                if resumed_job["stage"] in ("completed", "failed"):
+                    break
+
+            self.assertEqual(resumed_job["stage"], "completed", msg=resumed_job.get("error_message"))
+            self.assertEqual(scrape_calls, 1, "Checkpoint resume must NOT re-scrape!")
+            self.assertEqual(gemini_calls, 2, "Checkpoint resume must NOT re-call Gemini!")
+            self.assertEqual(tts_attempts, 2)
+
+            # 3. Verify web_gen_jobs.json persistence & server restart recovery of active jobs -> paused
+            store_file = self.gen_manager._pipeline.store_path
+            self.assertTrue(store_file.is_file())
+            import json as _json
+
+            persisted = _json.loads(store_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(persisted["jobs"]), 1)
+            # Simulate an active job interrupted mid-TTS when server restarted
+            interrupted = dict(persisted["jobs"][0])
+            interrupted["job_id"] = "job-interrupted-restart"
+            interrupted["stage"] = "synthesizing"
+            interrupted["steps"] = [
+                {"key": "scrape", "label": "Cào bài", "status": "done", "detail": "OK"},
+                {"key": "tts", "label": "TTS", "status": "running", "detail": "2/5 đoạn"},
+            ]
+            crash_store = Path(self._tmp.name) / "crash_gen_jobs.json"
+            crash_store.write_text(_json.dumps({"version": 1, "jobs": [interrupted]}), encoding="utf-8")
+            reloaded_mgr = HeadlessPipelineManager(self.settings, store_path=crash_store)
+            try:
+                reloaded_job = reloaded_mgr.jobs.get("job-interrupted-restart")
+                self.assertIsNotNone(reloaded_job)
+                self.assertEqual(reloaded_job.stage, "paused")
+                self.assertEqual(reloaded_job.steps[0]["status"], "done")
+                self.assertEqual(reloaded_job.steps[1]["status"], "waiting")
+            finally:
+                reloaded_mgr._executor.shutdown(wait=False)
+
+            # 4. Test Pause + Batch Resume (`resume_paused`) + Cancel + Delete + Clear Finished
+            gate = threading.Event()
+
+            def gated_tts(segments, audio_dir, **_kwargs):
+                should_abort = _kwargs.get("should_abort")
+                for _ in range(40):
+                    if should_abort and should_abort():
+                        from threadstudio.tts.router import TTSAbortedError
+                        raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+                    if gate.is_set():
+                        break
+                    threading.Event().wait(0.02)
+                audio_dir.mkdir(parents=True, exist_ok=True)
+                for idx, s in enumerate(segments):
+                    wav = audio_dir / f"{idx:02d}_{s.seg_id}.wav"
+                    wav.write_bytes(b"RIFFfakewav")
+                    s.audio_wav_path = str(wav)
+                    s.duration_sec = 1.5
+                    s.start_sec = idx * 1.6
+                    s.end_sec = (idx + 1) * 1.6
+                return 3.2
+
+            with patch("threadstudio.tts.router.TTSRouter.synthesize_segments_parallel", side_effect=gated_tts):
+                resp2 = await self.client.post(
+                    "/api/generate",
+                    json={"urls": ["https://www.threads.com/@ngeuytnih/post/PAUSE_ME"]},
+                )
+                jid2 = (await resp2.json())["jobs"][0]["job_id"]
+                await asyncio.sleep(0.08)
+
+                pause_resp = await self.client.post(f"/api/generate/jobs/{jid2}/pause")
+                self.assertEqual(pause_resp.status, 200)
+                self.assertEqual((await pause_resp.json())["job"]["stage"], "paused")
+
+                # Release gate and resume via batch action
+                gate.set()
+                batch_res = await self.client.post(
+                    "/api/generate/jobs/batch",
+                    json={"action": "resume_paused"},
+                )
+                self.assertEqual(batch_res.status, 200)
+                self.assertEqual((await batch_res.json())["affected"], 1)
+
+                done2 = {}
+                for _ in range(50):
+                    await asyncio.sleep(0.05)
+                    done2 = (await (await self.client.get(f"/api/generate/jobs/{jid2}")).json())["job"]
+                    if done2["stage"] in ("completed", "failed"):
+                        break
+                self.assertEqual(done2["stage"], "completed")
+
+                # Submit a 3rd job, cancel it, then delete it individually
+                gate.clear()
+                resp3 = await self.client.post(
+                    "/api/generate",
+                    json={"urls": ["https://www.threads.com/@ngeuytnih/post/CANCEL_ME"]},
+                )
+                jid3 = (await resp3.json())["jobs"][0]["job_id"]
+                cancel_resp = await self.client.post(f"/api/generate/jobs/{jid3}/cancel")
+                self.assertEqual(cancel_resp.status, 200)
+                self.assertEqual((await cancel_resp.json())["job"]["stage"], "cancelled")
+
+                del_resp = await self.client.delete(f"/api/generate/jobs/{jid3}")
+                self.assertEqual(del_resp.status, 200)
+                missing_resp = await self.client.get(f"/api/generate/jobs/{jid3}")
+                self.assertEqual(missing_resp.status, 404)
+
+                # Clear finished jobs -> clears jid & jid2 from queue, while generated videos remain intact
+                clear_resp = await self.client.post(
+                    "/api/generate/jobs/batch",
+                    json={"action": "clear_finished"},
+                )
+                self.assertEqual(clear_resp.status, 200)
+                self.assertEqual((await clear_resp.json())["jobs"], [])
+                vids_still_here = (await (await self.client.get("/api/generated-videos")).json())["videos"]
+                self.assertGreaterEqual(len(vids_still_here), 1)
+
+
+class TestTTSResilienceAndCache(unittest.TestCase):
+    def test_format_tts_error_sanitizes_capcut_qps_dict(self) -> None:
+        from threadstudio.tts.router import format_tts_error
+
+        raw_exc = RuntimeError(
+            "TTS Task failed: {'ret': '0', 'errmsg': 'success', 'data': {'tasks': [{'err_code': 40200011, 'err_msg': 'ExceededQPSQuota'}]}}"
+        )
+        msg = format_tts_error(raw_exc)
+        self.assertIn("QPS Quota", msg)
+        self.assertNotIn("'ret'", msg)
+
+    def test_capcut_qps_quota_falls_back_to_gender_matched_edge_tts(self) -> None:
+        import wave
+        from unittest.mock import patch
+        from threadstudio.tts.router import TTSRouter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            router = TTSRouter()
+            edge_voices_called: list[str] = []
+
+            def fake_capcut(_text, _voice, _dest, **_kwargs):
+                raise RuntimeError("{'err_code': 40200011, 'err_msg': 'ExceededQPSQuota'}")
+
+            def fake_edge(_text, voice, dest, **_kwargs):
+                edge_voices_called.append(voice)
+                dest.write_bytes(b"fake_mp3")
+
+            def fake_norm(_src, dst_wav, **_kwargs):
+                with wave.open(str(dst_wav), "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(44100)
+                    wf.writeframes(b"\x00\x00\x00\x00" * 22050)  # 0.5s
+
+            with (
+                patch.object(router, "_synth_capcut", side_effect=fake_capcut),
+                patch.object(router, "_synth_edge", side_effect=fake_edge),
+                patch("threadstudio.tts.router._normalize_to_wav", side_effect=fake_norm),
+            ):
+                dur_f = router.synthesize_single("Xin chào", "capcut:BV421_vivn_streaming", tmp_dir / "f.wav")
+                dur_m = router.synthesize_single("Xin chào", "capcut:BV075_streaming", tmp_dir / "m.wav")
+
+            self.assertAlmostEqual(dur_f, 0.5, places=2)
+            self.assertAlmostEqual(dur_m, 0.5, places=2)
+            self.assertEqual(edge_voices_called, ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"])
+
+    def test_synthesize_segments_parallel_reuses_valid_wav_on_disk(self) -> None:
+        import wave
+        from unittest.mock import patch
+        from threadstudio.tts.router import TTSRouter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audio_dir = Path(tmp) / "audio"
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            cached_wav = audio_dir / "00_root.wav"
+            with wave.open(str(cached_wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(b"\x01\x00\x01\x00" * 44100)  # 1.0s valid WAV (>1024 bytes)
+
+            segs = [
+                SegmentItem(seg_id="root", is_root_post=True, username="a", raw_text="Câu 1", spoken_text="Câu 1"),
+                SegmentItem(seg_id="cmt_01", is_root_post=False, username="b", raw_text="Câu 2", spoken_text="Câu 2"),
+            ]
+            router = TTSRouter()
+            synthesized_targets: list[str] = []
+
+            def fake_single(_txt, _voice, out_wav, **_kwargs):
+                synthesized_targets.append(out_wav.name)
+                with wave.open(str(out_wav), "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(44100)
+                    wf.writeframes(b"\x01\x00\x01\x00" * 35280)  # 0.8s
+                return 0.8
+
+            with patch.object(router, "synthesize_single", side_effect=fake_single):
+                total_dur = router.synthesize_segments_parallel(segs, audio_dir, reuse_existing=True)
+
+            # `00_root.wav` was reused from disk without calling synthesize_single!
+            self.assertEqual(synthesized_targets, ["01_cmt_01.wav"])
+            self.assertGreater(total_dur, 1.8)
+            self.assertTrue(segs[0].audio_wav_path.endswith("00_root.wav"))
+            self.assertTrue(segs[1].audio_wav_path.endswith("01_cmt_01.wav"))
 
 
 if __name__ == "__main__":

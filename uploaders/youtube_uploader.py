@@ -17,7 +17,7 @@ lẫn tiếng Anh mà không phụ thuộc vào nhãn văn bản.
 - Thông tin cơ bản (Details):
   + `title` (str | None): Tiêu đề video (tối đa 100 ký tự trên YouTube).
   + `description` (str | None): Mô tả chi tiết video.
-  + `thumbnail_path` (str | None): Ảnh thumbnail tùy chỉnh (tự bỏ qua nếu là Shorts).
+  + `thumbnail_path` (str | None): Ảnh thumbnail tùy chỉnh (hỗ trợ cả Shorts lẫn video dài nếu kênh đã bật tính năng).
   + `playlists` (list[str]): Danh sách tên playlist cần tích chọn.
   + `made_for_kids` (bool, mặc định False): Nội dung dành cho trẻ em hay không.
   + `age_restricted` (bool | None): Giới hạn độ tuổi 18+.
@@ -42,7 +42,7 @@ lẫn tiếng Anh mà không phụ thuộc vào nhãn văn bản.
   + `schedule_time` (str | None): Giờ hẹn giờ (vd: "18:30").
   + `schedule_timezone` (str | None): Index `test-id` ("0".."83") hoặc chuỗi ("GMT+0700").
   + `dry_run` (bool, mặc định False): True để điền toàn bộ form nhưng không bấm Save/Publish.
-- Kết quả trả về (`UploadResult`): `video_link`, `original_filename`, `visibility`.
+- Kết quả trả về (`UploadResult`): `video_link`, `original_filename`, `visibility`, `thumbnail_applied`, `thumbnail_note`.
 
 ================================================================================
 3. HƯỚNG DẪN SỬ DỤNG CHI TIẾT
@@ -70,8 +70,9 @@ Tùy chọn CLI:
 ================================================================================
 4. LƯU Ý VẬN HÀNH
 ================================================================================
-- Với video Shorts (dọc), YouTube Studio Web thường không hiển thị ô upload custom
-  thumbnail; script đã có kiểm tra an toàn để không bị lỗi nếu `thumbnail_path` được truyền.
+- YouTube Studio Web hỗ trợ upload custom thumbnail cho cả video dài và Shorts; tuy nhiên
+  kênh cần mở khóa Intermediate features (xác minh SĐT). Script sẽ đợi YouTube tải và gắn
+  xong thumbnail trước khi chuyển bước, đồng thời phát hiện nếu kênh bị khóa tính năng này.
 - Khi kênh đạt giới hạn tải lên hằng ngày (`.error-short` / `.error-details`), script tự
   động bấm đóng `ytcp-uploads-dialog` để dọn sạch phiên trình duyệt rồi raise `RuntimeError`
   ngay lập tức để tầng dịch vụ phân loại `quota_exceeded`.
@@ -153,6 +154,8 @@ class UploadResult:
     video_link: str
     original_filename: str
     visibility: str
+    thumbnail_applied: Optional[bool] = None
+    thumbnail_note: str = ""
 
 
 def _click_radio(scope: Locator | Page, selector: str) -> None:
@@ -483,6 +486,117 @@ def _dismiss_studio_modals(page: Page) -> None:
             break
 
 
+def _dismiss_secondary_feature_dialog(page: Page) -> str:
+    """Close any secondary feature-eligibility/phone-verification dialog outside ytcp-uploads-dialog."""
+    try:
+        msg = page.evaluate(
+            """() => {
+                const dialogs = Array.from(document.querySelectorAll(
+                    'ytcp-feature-eligibility-dialog, tp-yt-paper-dialog, ytcp-dialog'
+                ));
+                for (const dlg of dialogs) {
+                    if (dlg.closest('ytcp-uploads-dialog')) continue;
+                    const style = window.getComputedStyle(dlg);
+                    const isVisible = (dlg.offsetParent !== null || dlg.hasAttribute('opened')) &&
+                        style.display !== 'none' && style.visibility !== 'hidden';
+                    if (!isVisible) continue;
+                    const txt = (dlg.innerText || '').trim();
+                    if (!txt) continue;
+                    const isFeatureGate = dlg.matches('ytcp-feature-eligibility-dialog') ||
+                        /phone|verify|eligible|gain access|intermediate|xác minh|tính năng|số điện thoại|đủ điều kiện/i.test(txt);
+                    if (!isFeatureGate) continue;
+                    const closeBtn = dlg.querySelector(
+                        '#close-button button, #cancel-button button, #dismiss-button button, ' +
+                        'button[aria-label="Close"], button[aria-label="Đóng"]'
+                    );
+                    if (closeBtn) closeBtn.click();
+                    return txt.slice(0, 300);
+                }
+                return '';
+            }"""
+        )
+        return str(msg or "").strip()
+    except Exception:
+        return ""
+
+
+def _upload_thumbnail(page: Page, dialog: Locator, thumbnail_path: Optional[str]) -> tuple[Optional[bool], str]:
+    """Upload custom thumbnail inside ytcp-uploads-dialog and wait until YouTube confirms selection."""
+    if not thumbnail_path:
+        return None, ""
+
+    resolved_thumb = str(Path(thumbnail_path).expanduser().resolve())
+    thumb_editor = dialog.locator("ytcp-video-thumbnail-editor").first
+    try:
+        thumb_editor.wait_for(state="visible", timeout=8000)
+        thumb_editor.scroll_into_view_if_needed()
+    except Exception:
+        return False, "Không tìm thấy khung Thumbnail trên YouTube Studio"
+
+    thumb_input = thumb_editor.locator("input#file-loader, input[type='file']").first
+    for _ in range(12):  # wait up to 6s for Polymer <ps-dom-if> to mount input#file-loader
+        if thumb_input.count() > 0:
+            break
+        page.wait_for_timeout(500)
+
+    if thumb_input.count() > 0:
+        if thumb_input.is_disabled():
+            return False, "Kênh chưa mở khóa Custom Thumbnail (cần xác minh SĐT)"
+        thumb_input.set_input_files(resolved_thumb)
+    else:
+        select_btn = thumb_editor.locator(
+            "ytcp-thumbnail-uploader button#select-button, ytcp-video-custom-still-editor button#select-button"
+        ).first
+        if select_btn.count() == 0 or not select_btn.is_visible():
+            return False, "Kênh chưa mở khóa Custom Thumbnail (cần xác minh SĐT)"
+        try:
+            with page.expect_file_chooser(timeout=2500) as fc_info:
+                select_btn.click()
+            fc_info.value.set_files(resolved_thumb)
+        except Exception:
+            _dismiss_secondary_feature_dialog(page)
+            return False, "Kênh chưa xác minh SĐT để bật Custom Thumbnail"
+
+    for _ in range(40):  # wait up to 20s for upload + preview confirmation
+        if _dismiss_secondary_feature_dialog(page):
+            return False, "Kênh chưa xác minh SĐT để bật Custom Thumbnail"
+
+        err_loc = thumb_editor.locator(".error-tip-container").first
+        if err_loc.count() > 0 and err_loc.is_visible():
+            err_txt = err_loc.inner_text().strip()
+            if err_txt:
+                return False, f"YouTube từ chối ảnh bìa: {err_txt}"
+
+        state = thumb_editor.evaluate(
+            """(ed) => {
+                const up = ed.querySelector('ytcp-thumbnail-uploader');
+                if (!up) return { found: false };
+                const hasSelected = up.hasAttribute('selected');
+                const isUploading = up.hasAttribute('uploading');
+                const activeSpinner = Boolean(
+                    up.querySelector('tp-yt-paper-spinner-lite[active], tp-yt-paper-spinner[active]')
+                );
+                const img = up.querySelector('img#img-with-fallback, img');
+                const imgSrc = img ? (img.getAttribute('src') || img.src || '') : '';
+                const imgOk = Boolean(img && imgSrc && (!img.complete || img.naturalWidth > 0));
+                return { found: true, hasSelected, isUploading, activeSpinner, imgOk };
+            }"""
+        )
+        if (
+            state.get("found")
+            and state.get("hasSelected")
+            and not state.get("isUploading")
+            and not state.get("activeSpinner")
+            and state.get("imgOk")
+        ):
+            page.wait_for_timeout(800)
+            return True, ""
+
+        page.wait_for_timeout(500)
+
+    return False, "Quá thời gian chờ YouTube tải xong ảnh bìa"
+
+
 def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     """Execute the full YouTube Studio upload flow for a single video."""
     studio_url = f"https://studio.youtube.com/channel/{cfg.channel_id}"
@@ -524,10 +638,7 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     _check_upload_error(page, dialog)
     _fill_contenteditable(dialog, "#description-textarea #textbox", cfg.description)
 
-    if cfg.thumbnail_path:
-        thumb_input = dialog.locator("ytcp-video-thumbnail-editor input[type='file']").first
-        if thumb_input.count() > 0:
-            thumb_input.set_input_files(str(Path(cfg.thumbnail_path).expanduser().resolve()))
+    thumb_applied, thumb_note = _upload_thumbnail(page, dialog, cfg.thumbnail_path)
 
     _select_playlists(page, dialog, cfg.playlists)
 
@@ -562,6 +673,11 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     # 7. Visibility / Schedule & Save
     _configure_visibility(page, dialog, cfg)
     if not cfg.dry_run:
+        if thumb_applied:
+            for _ in range(10):
+                if dialog.locator("ytcp-thumbnail-uploader[uploading]").count() == 0:
+                    break
+                page.wait_for_timeout(500)
         done_btn = dialog.locator("#done-button button").first
         for _ in range(180):
             if done_btn.get_attribute("aria-disabled") != "true" and not done_btn.is_disabled():
@@ -592,6 +708,8 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
         video_link=video_link,
         original_filename=original_filename,
         visibility=cfg.visibility.upper(),
+        thumbnail_applied=thumb_applied,
+        thumbnail_note=thumb_note,
     )
 
 

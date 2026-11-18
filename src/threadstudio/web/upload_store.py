@@ -3,9 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
+import json
 from pathlib import Path
 import re
+import urllib.parse
 import uuid
+
+from PIL import Image, ImageOps
 
 from ..core.config import project_root
 
@@ -66,17 +71,138 @@ class UploadStore:
         target_dir.mkdir(parents=True, exist_ok=True)
         return thumb_id, target_dir / safe_name, safe_name
 
-    def resolve_thumbnail(self, thumb_id: str) -> Path:
-        """Resolve a stored thumbnail path safely by thumbnail_id."""
-        if not re.fullmatch(r"[a-f0-9]{8,32}", thumb_id or ""):
-            raise FileNotFoundError("thumbnail_id không hợp lệ.")
-        folder = (self.thumbnail_dir / thumb_id).resolve()
-        if not folder.is_relative_to(self.thumbnail_dir) or not folder.is_dir():
-            raise FileNotFoundError("Không tìm thấy ảnh thumbnail.")
-        files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS]
-        if not files:
-            raise FileNotFoundError("Thư mục thumbnail trống.")
-        return files[0]
+    def resolve_thumbnail(self, thumb_id: str, *, for_publish: bool = False) -> Path:
+        """Resolve a stored thumbnail path safely by hex thumbnail_id or 'out:<rel_path>'."""
+        raw_id = thumb_id or ""
+        if re.fullmatch(r"[a-f0-9]{8,32}", raw_id):
+            folder = (self.thumbnail_dir / raw_id).resolve()
+            if not folder.is_relative_to(self.thumbnail_dir) or not folder.is_dir():
+                raise FileNotFoundError("Không tìm thấy ảnh thumbnail.")
+            files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS]
+            if not files:
+                raise FileNotFoundError("Thư mục thumbnail trống.")
+            return files[0]
+
+        if raw_id.startswith("out:"):
+            rel_path = raw_id[4:].strip()
+            if not rel_path:
+                raise FileNotFoundError("thumbnail_id không hợp lệ.")
+            candidate = (self.output_dir / rel_path).resolve()
+            if (
+                not candidate.is_relative_to(self.output_dir)
+                or not candidate.is_file()
+                or candidate.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS
+            ):
+                raise FileNotFoundError("Không tìm thấy ảnh thumbnail.")
+            if not for_publish:
+                return candidate
+            return self._ensure_contained_916(candidate)
+
+        raise FileNotFoundError("thumbnail_id không hợp lệ.")
+
+    def _ensure_contained_916(self, image_path: Path) -> Path:
+        """Render and cache a 1080x1920 (9:16) letterboxed cover image preserving full content."""
+        try:
+            stat = image_path.stat()
+            digest = hashlib.sha256(f"v2:{image_path}:{stat.st_mtime_ns}".encode("utf-8")).hexdigest()[:24]
+            padded_dir = self.thumbnail_dir / "contained_916"
+            padded_dir.mkdir(parents=True, exist_ok=True)
+            padded_path = padded_dir / f"{digest}.jpg"
+            if padded_path.is_file() and padded_path.stat().st_size > 0:
+                return padded_path
+            with Image.open(image_path) as im:
+                transposed = ImageOps.exif_transpose(im)
+                padded = ImageOps.pad(
+                    transposed.convert("RGB"),
+                    (1080, 1920),
+                    method=Image.Resampling.LANCZOS,
+                    color=(7, 11, 20),
+                )
+                padded.save(padded_path, format="JPEG", quality=85, optimize=True)
+            return padded_path
+        except Exception:
+            return image_path
+
+    def list_threads_thumbnails_for_output(self, source_id: str) -> list[dict]:
+        """List scraped Threads post & enabled-comment images for an output video, post first."""
+        stored = self.resolve_source("output", source_id)
+        job_dir = stored.path.parent
+
+        segments: list[dict] | None = None
+        for json_name in ("content-reviewed.json", "timeline.json", "content.json"):
+            json_path = job_dir / json_name
+            if not json_path.is_file():
+                continue
+            try:
+                parsed = json.loads(json_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, list):
+                    segments = [item for item in parsed if isinstance(item, dict)]
+                    break
+            except Exception:
+                continue
+
+        if not segments:
+            return []
+
+        ordered = sorted(segments, key=lambda s: not bool(s.get("is_root_post")))
+        seen_rels: set[str] = set()
+        results: list[dict] = []
+
+        for seg in ordered:
+            is_root = bool(seg.get("is_root_post"))
+            if not is_root and not seg.get("enabled", True):
+                continue
+
+            username = str(seg.get("username") or "").strip()
+            for raw_p in seg.get("image_locals") or []:
+                p_str = str(raw_p or "").strip()
+                if not p_str:
+                    continue
+                cand = Path(p_str)
+                resolved: Path | None = None
+                try:
+                    cand_res = cand.resolve() if cand.is_absolute() else (job_dir / cand).resolve()
+                    if cand_res.is_file() and cand_res.is_relative_to(self.output_dir):
+                        resolved = cand_res
+                except OSError:
+                    resolved = None
+
+                if resolved is None:
+                    fallback = job_dir / "media-cache" / cand.name
+                    try:
+                        fb_res = fallback.resolve()
+                        if fb_res.is_file() and fb_res.is_relative_to(self.output_dir):
+                            resolved = fb_res
+                    except OSError:
+                        resolved = None
+
+                if resolved is None:
+                    continue
+                if resolved.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+                    continue
+                if "_avatar_" in resolved.name:
+                    continue
+
+                rel = resolved.relative_to(self.output_dir).as_posix()
+                if rel in seen_rels:
+                    continue
+                seen_rels.add(rel)
+
+                thumb_id = f"out:{rel}"
+                encoded = urllib.parse.quote(thumb_id, safe="")
+                results.append(
+                    {
+                        "thumbnail_id": thumb_id,
+                        "filename": resolved.name,
+                        "size_bytes": resolved.stat().st_size,
+                        "preview_url": f"/api/thumbnails/preview?thumbnail_id={encoded}",
+                        "source_kind": "post" if is_root else "comment",
+                        "author": username,
+                        "label": "Ảnh bài gốc" if is_root else (f"@{username}" if username else "Ảnh bình luận"),
+                    }
+                )
+
+        return results
 
     def allocate_upload_target(self, original_filename: str) -> tuple[str, Path, str]:
         """Allocate a unique directory for an incoming upload stream."""

@@ -1,4 +1,4 @@
-"""Headless Threads-to-Video generation manager and sidecar JSON catalog."""
+"""Headless Threads-to-Video generation manager, lifecycle controls, and sidecar JSON catalog."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -7,6 +7,12 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
+from ..ai.metadata_generator import (
+    GeneratedMetadata,
+    build_heuristic_metadata,
+    generate_high_ctr_metadata,
+    load_segments_for_output_video,
+)
 from ..assets_gen import ensure_sample_assets
 from ..core.config import AppSettings
 from ..core.ffmpeg_utils import ensure_ffmpeg_in_path
@@ -15,9 +21,22 @@ from ..core.models import (
     CommentMode,
     JobStage,
     LayoutConfig,
+    SegmentItem,
     VideoJob,
+    ensure_root_first,
 )
-from .headless_pipeline import HeadlessPipelineManager
+from .headless_pipeline import ACTIVE_STAGES, HeadlessPipelineManager
+
+_INTERNAL_DIAGNOSTIC_JSONS = {
+    "content.json",
+    "content-reviewed.json",
+    "translation.json",
+    "translation-reviewed.json",
+    "selected-media.json",
+    "v2-layout.json",
+    "timeline.json",
+    "ai-metadata.json",
+}
 
 
 def _serialize_video_job(job: VideoJob, output_root: Path) -> dict[str, Any]:
@@ -27,6 +46,9 @@ def _serialize_video_job(job: VideoJob, output_root: Path) -> dict[str, Any]:
             rel_mp4 = Path(job.output_mp4).resolve().relative_to(output_root.resolve()).as_posix()
         except Exception:
             rel_mp4 = ""
+    ordered_segments = ensure_root_first(job.segments)
+    if not job.steps:
+        job.init_pipeline_steps()
     return {
         "job_id": job.job_id,
         "source_url": job.source_url,
@@ -38,12 +60,20 @@ def _serialize_video_job(job: VideoJob, output_root: Path) -> dict[str, Any]:
         "status_detail": job.status_detail,
         "error_message": job.error_message,
         "require_review": job.require_review,
+        "use_offline_normalizer": job.use_offline_normalizer,
+        "use_ai_normalizer": job.use_ai_normalizer,
+        "generate_high_ctr_metadata": job.generate_high_ctr_metadata,
         "comment_mode": job.comment_mode,
         "max_comments": job.max_comments,
         "voice_speed": job.voice_speed,
         "total_duration_sec": round(job.total_duration_sec, 1),
         "video_rel_path": rel_mp4,
         "preview_url": f"/api/media/preview?source_type=output&source_id={rel_mp4}" if rel_mp4 else "",
+        "generated_title": job.generated_title,
+        "generated_description": job.generated_description,
+        "generated_keywords": list(job.generated_keywords),
+        "steps": [dict(st) for st in job.steps],
+        "logs": list(job.logs),
         "segments": [
             {
                 "seg_id": s.seg_id,
@@ -55,7 +85,7 @@ def _serialize_video_job(job: VideoJob, output_root: Path) -> dict[str, Any]:
                 "likes": s.likes,
                 "voice_id": s.voice_id,
             }
-            for s in job.segments
+            for s in ordered_segments
         ],
     }
 
@@ -65,32 +95,45 @@ def _sidecar_path_for_mp4(mp4_path: Path) -> Path:
 
 
 class GenerationManager:
-    """Coordinates headless Threads video generation jobs and sidecar JSON metadata."""
+    """Coordinates headless Threads video generation jobs, persistence, and sidecar JSON metadata."""
 
     def __init__(
         self,
         settings: AppSettings,
         *,
+        store_path: Path | None = None,
         emit_event: Callable[[str, dict[str, Any]], None] | None = None,
         pipeline: HeadlessPipelineManager | None = None,
     ) -> None:
         self.settings = settings
         self._emit = emit_event or (lambda _ev, _data: None)
         self._lock = threading.Lock()
-        self._pipeline = pipeline
         self._env_ready = False
 
-    def _ensure_pipeline(self) -> HeadlessPipelineManager:
+        if store_path is not None:
+            resolved_store = store_path
+        elif self.settings.output_root:
+            resolved_store = Path(self.settings.output_root).resolve().parent / "web_gen_jobs.json"
+        else:
+            resolved_store = self.settings.user_data_dir() / "web_gen_jobs.json"
+        self.store_path = resolved_store
+
+        self._pipeline = pipeline or HeadlessPipelineManager(
+            self.settings,
+            store_path=self.store_path,
+            prepare_env_fn=self._prepare_runtime_env,
+            on_job_changed=self._handle_job_changed,
+            on_job_finished=self._handle_job_finished,
+        )
+
+    def _prepare_runtime_env(self) -> None:
         if not self._env_ready:
             ensure_ffmpeg_in_path()
             ensure_sample_assets()
             self._env_ready = True
-        if self._pipeline is None:
-            self._pipeline = HeadlessPipelineManager(
-                self.settings,
-                on_job_changed=self._handle_job_changed,
-                on_job_finished=self._handle_job_finished,
-            )
+
+    def _ensure_pipeline(self) -> HeadlessPipelineManager:
+        self._prepare_runtime_env()
         return self._pipeline
 
     def _handle_job_changed(self, job: VideoJob) -> None:
@@ -108,18 +151,26 @@ class GenerationManager:
         output_root = self.settings.resolved_output_root().resolve()
         rel_path = mp4_path.resolve().relative_to(output_root).as_posix()
 
-        # Derive clean title & description from root post segment if available
-        root_seg = next((s for s in job.segments if s.is_root_post), None)
-        raw_caption = (root_seg.spoken_text or root_seg.raw_text).strip() if root_seg else ""
-        title = (raw_caption[:90] + "...") if len(raw_caption) > 90 else (raw_caption or mp4_path.stem)
+        ordered_segments = ensure_root_first(job.segments)
+        if job.generated_title.strip():
+            title = job.generated_title.strip()
+            description = job.generated_description.strip()
+            keywords = list(job.generated_keywords) or ["shorts", "threads"]
+        else:
+            heuristic = build_heuristic_metadata(ordered_segments, video_filename=mp4_path.name)
+            root_seg = next((s for s in ordered_segments if s.is_root_post), None)
+            raw_caption = (root_seg.spoken_text or root_seg.raw_text).strip() if root_seg else ""
+            title = (raw_caption[:90] + "...") if len(raw_caption) > 90 else (raw_caption or heuristic.title)
+            description = raw_caption or heuristic.description
+            keywords = ["shorts", "threads"]
 
         payload = {
             "version": 1,
             "id": f"vid-{job.job_id}",
             "job_id": job.job_id,
             "title": title,
-            "description": raw_caption,
-            "keywords": ["shorts", "threads"],
+            "description": description,
+            "keywords": keywords,
             "source_url": job.source_url,
             "video_rel_path": rel_path,
             "filename": mp4_path.name,
@@ -141,7 +192,10 @@ class GenerationManager:
         max_comments: int = 8,
         voice_speed: float = 1.25,
         hide_username: bool = False,
-        require_review: bool = True,
+        use_offline_normalizer: bool = True,
+        use_ai_normalizer: bool = True,
+        generate_high_ctr_metadata: bool = True,
+        require_review: bool = False,
         layout_dict: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         pipeline = self._ensure_pipeline()
@@ -157,6 +211,9 @@ class GenerationManager:
             job = VideoJob(
                 source_url=cleaned,
                 require_review=bool(require_review),
+                use_offline_normalizer=bool(use_offline_normalizer),
+                use_ai_normalizer=bool(use_ai_normalizer),
+                generate_high_ctr_metadata=bool(generate_high_ctr_metadata),
                 comment_mode=comment_mode,
                 max_comments=max(1, min(30, int(max_comments))),
                 voice_speed=max(0.7, min(1.8, float(voice_speed))),
@@ -165,6 +222,8 @@ class GenerationManager:
                 layout=layout,
                 media=self.settings.media,
             )
+            job.init_pipeline_steps()
+            job.append_log(f"Đã thêm vào hàng đợi tạo video: {cleaned}")
             jobs.append(job)
 
         if not jobs:
@@ -178,8 +237,6 @@ class GenerationManager:
         return dtos
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        if self._pipeline is None:
-            return []
         out_root = self.settings.resolved_output_root()
         return [
             _serialize_video_job(self._pipeline.jobs[jid], out_root)
@@ -188,8 +245,6 @@ class GenerationManager:
         ]
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        if self._pipeline is None:
-            return None
         job = self._pipeline.jobs.get(job_id)
         if not job:
             return None
@@ -212,17 +267,138 @@ class GenerationManager:
                         seg_map[sid].spoken_text = str(item["spoken_text"])
                     if "enabled" in item:
                         seg_map[sid].enabled = bool(item["enabled"])
+        job.ensure_root_first()
 
         pipeline.approve_and_render(job_id)
         return _serialize_video_job(job, self.settings.resolved_output_root())
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
-        pipeline = self._ensure_pipeline()
-        job = pipeline.jobs.get(job_id)
-        if not job:
-            raise KeyError("Không tìm thấy job tạo video.")
-        pipeline.cancel_job(job_id)
+    def pause_job(self, job_id: str) -> dict[str, Any]:
+        job = self._pipeline.pause_job(job_id)
         return _serialize_video_job(job, self.settings.resolved_output_root())
+
+    def resume_job(self, job_id: str, *, from_scratch: bool = False) -> dict[str, Any]:
+        pipeline = self._ensure_pipeline()
+        job = pipeline.resume_job(job_id, from_scratch=from_scratch)
+        return _serialize_video_job(job, self.settings.resolved_output_root())
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self._pipeline.cancel_job(job_id)
+        return _serialize_video_job(job, self.settings.resolved_output_root())
+
+    def delete_job(self, job_id: str) -> bool:
+        removed = self._pipeline.delete_job(job_id)
+        if not removed:
+            raise KeyError("Không tìm thấy job tạo video cần xóa.")
+        self._emit("gen_job_deleted", {"job_id": job_id})
+        return True
+
+    def batch_action(self, action: str) -> dict[str, Any]:
+        clean = (action or "").strip().lower()
+        affected = 0
+
+        if clean == "retry_failed":
+            pipeline = self._ensure_pipeline()
+            target_ids = [
+                jid for jid in list(pipeline.job_order)
+                if jid in pipeline.jobs and pipeline.jobs[jid].stage == JobStage.FAILED.value
+            ]
+            for jid in target_ids:
+                pipeline.resume_job(jid, from_scratch=False)
+                affected += 1
+
+        elif clean == "resume_paused":
+            pipeline = self._ensure_pipeline()
+            target_ids = [
+                jid for jid in list(pipeline.job_order)
+                if jid in pipeline.jobs and pipeline.jobs[jid].stage == JobStage.PAUSED.value
+            ]
+            for jid in target_ids:
+                pipeline.resume_job(jid, from_scratch=False)
+                affected += 1
+
+        elif clean == "pause_all":
+            target_ids = [
+                jid for jid in list(self._pipeline.job_order)
+                if jid in self._pipeline.jobs
+                and (
+                    self._pipeline.jobs[jid].stage in ACTIVE_STAGES
+                    or self._pipeline.jobs[jid].stage == JobStage.AWAITING_REVIEW.value
+                )
+            ]
+            for jid in target_ids:
+                self._pipeline.pause_job(jid)
+                affected += 1
+
+        elif clean == "clear_finished":
+            removed = self._pipeline.clear_finished_jobs()
+            affected = len(removed)
+            self._emit("gen_jobs_snapshot", {"gen_jobs": self.list_jobs()})
+
+        else:
+            raise ValueError(f"Hành động hàng loạt không hợp lệ: '{action}'.")
+
+        return {
+            "ok": True,
+            "action": clean,
+            "affected": affected,
+            "jobs": self.list_jobs(),
+        }
+
+    def regenerate_metadata_for_publish(
+        self,
+        *,
+        source_type: str = "",
+        source_id: str = "",
+        video_filename: str = "",
+        current_title: str = "",
+        current_description: str = "",
+        current_keywords: list[str] | None = None,
+        custom_prompt: str = "",
+        target_platforms: list[str] | None = None,
+    ) -> GeneratedMetadata:
+        """Generate or regenerate High-CTR metadata on demand for the Web Publisher form."""
+        segments: list[SegmentItem] = []
+        mp4_path: Path | None = None
+
+        if source_type == "output" and source_id.strip():
+            output_root = self.settings.resolved_output_root().resolve()
+            cand = (output_root / source_id.strip()).resolve()
+            if not cand.is_relative_to(output_root) or not cand.is_file():
+                raise FileNotFoundError("Không tìm thấy video output đã chọn.")
+            mp4_path = cand
+            segments = load_segments_for_output_video(cand.parent)
+            if not video_filename:
+                video_filename = cand.name
+
+        meta = generate_high_ctr_metadata(
+            segments=segments or None,
+            fallback_title=current_title,
+            fallback_description=current_description,
+            fallback_keywords=current_keywords,
+            video_filename=video_filename,
+            custom_prompt=custom_prompt,
+            target_platforms=target_platforms,
+            settings=self.settings,
+            require_ai=True,
+        )
+
+        # Persist updated metadata back into sidecar JSON if this is a generated output video
+        if mp4_path is not None:
+            sidecar = _sidecar_path_for_mp4(mp4_path)
+            if sidecar.is_file():
+                with self._lock:
+                    try:
+                        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+                        if isinstance(raw, dict):
+                            raw["title"] = meta.title
+                            raw["description"] = meta.description
+                            raw["keywords"] = list(meta.keywords)
+                            sidecar.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+                self._emit("generated_videos_updated", {"videos": self.list_generated_videos()})
+
+        return meta
 
     def list_generated_videos(self, limit: int = 60) -> list[dict[str, Any]]:
         """Scan output/ for generated .mp4 + .json sidecars and return clean UI items."""
@@ -232,15 +408,7 @@ class GenerationManager:
 
         items: list[tuple[float, dict[str, Any]]] = []
         for json_path in output_root.rglob("*.json"):
-            if json_path.name in {
-                "content.json",
-                "content-reviewed.json",
-                "translation.json",
-                "translation-reviewed.json",
-                "selected-media.json",
-                "v2-layout.json",
-                "timeline.json",
-            }:
+            if json_path.name in _INTERNAL_DIAGNOSTIC_JSONS:
                 continue
             mp4_path = json_path.with_suffix(".mp4")
             if not mp4_path.is_file():

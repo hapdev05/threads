@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import random
 import subprocess
+from typing import Callable
 import wave
 
 import numpy as np
@@ -18,6 +19,51 @@ CANVAS_W = 1080
 CANVAS_H = 1920
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
+
+
+class RenderAbortedError(RuntimeError):
+    """Raised when FFmpeg composition is cooperatively paused or cancelled."""
+
+
+def _run_interruptible_ffmpeg(
+    cmd: list[str],
+    *,
+    timeout: float,
+    output_file: Path,
+    error_prefix: str,
+    should_abort: Callable[[], bool] | None = None,
+    register_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> None:
+    if should_abort and should_abort():
+        raise RenderAbortedError("Đã dừng tiến trình ghép video.")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if register_proc:
+        register_proc(proc)
+    try:
+        _, stderr_text = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.communicate()
+        output_file.unlink(missing_ok=True)
+        raise RuntimeError(f"{error_prefix}: quá thời gian xử lý ({int(timeout)}s).") from exc
+    finally:
+        if register_proc:
+            register_proc(None)
+
+    if should_abort and should_abort():
+        output_file.unlink(missing_ok=True)
+        raise RenderAbortedError("Đã dừng tiến trình ghép video.")
+
+    if proc.returncode != 0 or not output_file.exists():
+        output_file.unlink(missing_ok=True)
+        tail = (stderr_text or "")[-380:].strip()
+        raise RuntimeError(f"{error_prefix}: {tail}")
 
 
 @lru_cache(maxsize=1)
@@ -53,8 +99,14 @@ def compose_final_video(
     out_dir: Path,
     *,
     prefer_nvenc: bool = True,
+    on_progress: Callable[[str, float], None] | None = None,
+    should_abort: Callable[[], bool] | None = None,
+    register_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> Path:
     """Assemble narration, BGM, SFX, looped 3D grid background, random B-roll, and timed cards."""
+    if should_abort and should_abort():
+        raise RenderAbortedError("Đã dừng ghép video.")
+
     segments = job.enabled_segments
     if not segments:
         raise RuntimeError("Job không có đoạn nội dung hợp lệ để ghép video.")
@@ -63,6 +115,8 @@ def compose_final_video(
     job.total_duration_sec = total_dur
 
     # 1. Build master audio track (narration + transition SFX + looped BGM)
+    if on_progress:
+        on_progress("Đang ghép lời đọc & trộn nhạc nền BGM/SFX...", 84.0)
     narration_wav = out_dir / "narration.wav"
     _build_narration_wav(segments, narration_wav, total_dur)
 
@@ -73,6 +127,8 @@ def compose_final_video(
         media=job.media,
         total_dur=total_dur,
         out_wav=master_audio_wav,
+        should_abort=should_abort,
+        register_proc=register_proc,
     )
 
     # 2. Pick background video
@@ -87,11 +143,15 @@ def compose_final_video(
     if job.layout.sub_enabled:
         sub_candidates = list_media_files(job.media.sub_video_dir, VIDEO_EXTS)
         if sub_candidates:
+            if on_progress:
+                on_progress("Đang nối video phụ B-roll...", 88.0)
             sub_reel_mp4, picked_subs = _build_sub_video_reel(
                 sub_candidates,
                 out_dir / "video-phu" / "sub_reel.mp4",
                 target_dur=total_dur,
                 layout=job.layout,
+                should_abort=should_abort,
+                register_proc=register_proc,
             )
 
     # Save diagnostic JSON artifacts matching original Threads Studio's output layout
@@ -118,6 +178,8 @@ def compose_final_video(
     )
 
     # 4. Build single-pass FFmpeg filter_complex graph
+    if on_progress:
+        on_progress("Đang xuất MP4 1080x1920...", 93.0)
     final_mp4 = out_dir / f"{job.title_slug}.mp4"
     _run_ffmpeg_compositor(
         bg_video=bg_video,
@@ -128,6 +190,8 @@ def compose_final_video(
         total_dur=total_dur,
         final_mp4=final_mp4,
         prefer_nvenc=prefer_nvenc,
+        should_abort=should_abort,
+        register_proc=register_proc,
     )
     job.output_mp4 = str(final_mp4)
     return final_mp4
@@ -172,6 +236,8 @@ def _mix_master_audio(
     media: MediaConfig,
     total_dur: float,
     out_wav: Path,
+    should_abort: Callable[[], bool] | None = None,
+    register_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> tuple[str, list[str]]:
     """Mix narration (100%) + looped BGM (bgm_volume_pct) + transition SFX (sfx_volume_pct)."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -224,9 +290,14 @@ def _mix_master_audio(
             str(out_wav),
         ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg audio mix failed: {res.stderr[-350:]}")
+    _run_interruptible_ffmpeg(
+        cmd,
+        timeout=90.0,
+        output_file=out_wav,
+        error_prefix="FFmpeg audio mix failed",
+        should_abort=should_abort,
+        register_proc=register_proc,
+    )
     return chosen_bgm, chosen_sfx
 
 
@@ -236,6 +307,8 @@ def _build_sub_video_reel(
     *,
     target_dur: float,
     layout: LayoutConfig,
+    should_abort: Callable[[], bool] | None = None,
+    register_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> tuple[Path, list[str]]:
     """Stitch random muted B-roll clips scaled/cropped to exact sub-video box dimensions."""
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -283,9 +356,14 @@ def _build_sub_video_reel(
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg sub-video stitch failed: {res.stderr[-350:]}")
+    _run_interruptible_ffmpeg(
+        cmd,
+        timeout=180.0,
+        output_file=out_mp4,
+        error_prefix="FFmpeg sub-video stitch failed",
+        should_abort=should_abort,
+        register_proc=register_proc,
+    )
     return out_mp4, [str(p) for p in picked]
 
 
@@ -299,6 +377,8 @@ def _run_ffmpeg_compositor(
     total_dur: float,
     final_mp4: Path,
     prefer_nvenc: bool,
+    should_abort: Callable[[], bool] | None = None,
+    register_proc: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> None:
     inputs: list[str] = [
         "-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(bg_video),
@@ -370,6 +450,11 @@ def _run_ffmpeg_compositor(
         "-t", f"{total_dur:.3f}",
         str(final_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if res.returncode != 0 or not final_mp4.exists():
-        raise RuntimeError(f"FFmpeg final render failed: {res.stderr[-450:]}")
+    _run_interruptible_ffmpeg(
+        cmd,
+        timeout=300.0,
+        output_file=final_mp4,
+        error_prefix="FFmpeg final render failed",
+        should_abort=should_abort,
+        register_proc=register_proc,
+    )

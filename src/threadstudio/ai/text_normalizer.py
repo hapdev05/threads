@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from pathlib import Path
 import re
-import urllib.request
+from typing import Callable
 
+from ..core.config import AppSettings
 from ..core.models import SegmentItem
+from .gemini_client import generate_gemini_json, has_gemini_api_key
+
+logger = logging.getLogger("threadstudio.ai")
 
 # High-frequency Vietnamese Threads/TikTok slang & abbreviations
 _VI_TEENCODE_MAP: dict[str, str] = {
@@ -126,41 +131,92 @@ def normalize_teencode_offline(text: str, *, allow_emotion_tags: bool = False) -
     return cleaned
 
 
+def _minimal_tts_clean(text: str) -> str:
+    """Strip unreadable raw URLs and collapse whitespace while leaving abbreviations untouched."""
+    if not text:
+        return ""
+    cleaned = _URL_RE.sub("", text)
+    cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip()
+    return cleaned
+
+
 def normalize_segments_batch(
     segments: list[SegmentItem],
     *,
     gemini_api_key: str = "",
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.8-flash",
     include_emotion_cues: bool = False,
+    use_offline: bool = True,
+    use_ai: bool = True,
+    settings: AppSettings | None = None,
+    on_step_event: Callable[[str, str, str], None] | None = None,
 ) -> dict[str, str]:
-    """Normalize a full list of Thread segments via Gemini (with image OCR) + offline fallback."""
-    offline_map: dict[str, str] = {}
-    for seg in segments:
-        base = normalize_teencode_offline(seg.raw_text, allow_emotion_tags=include_emotion_cues)
-        offline_map[seg.seg_id] = base or seg.raw_text.strip()
+    """Normalize Thread segments using layered Offline Dictionary and/or Gemini AI + Vision OCR."""
+    result_map: dict[str, str] = {}
+    if not segments:
+        return result_map
 
-    for seg in segments:
-        seg.spoken_text = offline_map[seg.seg_id]
+    # Layer 1: Deterministic Offline Dictionary (if enabled)
+    if use_offline:
+        if on_step_event:
+            on_step_event("offline_norm", "running", "Đang bung viết tắt bằng từ điển offline...")
+        for seg in segments:
+            base = normalize_teencode_offline(seg.raw_text, allow_emotion_tags=include_emotion_cues)
+            result_map[seg.seg_id] = base or seg.raw_text.strip()
+            seg.spoken_text = result_map[seg.seg_id]
+        if on_step_event:
+            on_step_event("offline_norm", "done", f"Đã xử lý {len(segments)} đoạn")
+    else:
+        for seg in segments:
+            base = _minimal_tts_clean(seg.raw_text) or seg.raw_text.strip()
+            result_map[seg.seg_id] = base
+            seg.spoken_text = base
+        if on_step_event:
+            on_step_event("offline_norm", "skipped", "Đã tắt")
 
-    if not gemini_api_key.strip() or not segments:
-        return offline_map
+    # Layer 2: Gemini AI Contextual Normalizer + Vision OCR (if enabled)
+    if not use_ai:
+        if on_step_event:
+            on_step_event("ai_norm", "skipped", "Đã tắt")
+        return result_map
+
+    ai_available = bool(gemini_api_key.strip()) or has_gemini_api_key(settings)
+    if not ai_available:
+        if on_step_event:
+            on_step_event("ai_norm", "warning", "Thiếu API Key — giữ bản offline")
+        return result_map
+
+    if on_step_event:
+        on_step_event("ai_norm", "running", "Đang chuẩn hóa lời đọc bằng Gemini AI...")
 
     try:
         gemini_map = _call_gemini_batch(
             segments,
             api_key=gemini_api_key.strip(),
-            model=gemini_model.strip() or "gemini-2.5-flash",
+            model=gemini_model.strip(),
             include_emotion_cues=include_emotion_cues,
+            settings=settings,
         )
+        applied = 0
         for seg in segments:
             if seg.seg_id in gemini_map and gemini_map[seg.seg_id].strip():
                 seg.spoken_text = gemini_map[seg.seg_id].strip()
-                offline_map[seg.seg_id] = seg.spoken_text
-    except Exception:
-        # Offline normalization is already populated on every segment
-        pass
+                result_map[seg.seg_id] = seg.spoken_text
+                applied += 1
+        if on_step_event:
+            on_step_event("ai_norm", "done", f"Đã chuẩn hóa {applied}/{len(segments)} đoạn")
+    except Exception as exc:
+        logger.warning("Gemini chuẩn hóa viết tắt tạm lỗi (%s) — giữ kết quả hiện có.", exc)
+        if on_step_event:
+            short_reason = str(exc).split(".")[0][:38]
+            fallback_note = (
+                f"Giữ bản offline ({short_reason})"
+                if use_offline
+                else f"Giữ văn bản gốc ({short_reason})"
+            )
+            on_step_event("ai_norm", "warning", fallback_note)
 
-    return offline_map
+    return result_map
 
 
 def _call_gemini_batch(
@@ -169,8 +225,8 @@ def _call_gemini_batch(
     api_key: str,
     model: str,
     include_emotion_cues: bool,
+    settings: AppSettings | None = None,
 ) -> dict[str, str]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     emotion_rule = (
         "Nếu câu có tiếng cười lớn (=))), haha) có thể chèn [cười], thở dài chèn [thở dài]."
         if include_emotion_cues
@@ -200,24 +256,14 @@ def _call_gemini_batch(
                 parts.append({"text": f"Ảnh đính kèm của đoạn {seg.seg_id}:"})
                 parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
-    body = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json",
-        },
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    parsed = generate_gemini_json(
+        parts,
+        settings=settings,
+        api_key=api_key,
+        model=model,
+        temperature=0.2,
+        timeout=38.0,
     )
-    with urllib.request.urlopen(req, timeout=35) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-
-    cand_text = raw["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(cand_text)
     if isinstance(parsed, dict):
         return {str(k): str(v) for k, v in parsed.items()}
     return {}

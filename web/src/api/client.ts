@@ -1,19 +1,45 @@
 import type {
+  AccountSettingsDTO,
+  BrowserProfileDTO,
+  CreateProfilePayload,
+  GeneratedMetadataDTO,
   GeneratedVideoItem,
+  GenerateMetadataPayload,
   GeneratePayload,
+  GenerationBatchAction,
   GenerationJob,
+  ManualChannelPayload,
+  ProfilesSnapshotDTO,
   PublishJob,
   PublishPayload,
+  ScanStateDTO,
   SegmentItemDTO,
   SocialChannel,
+  StartScanPayload,
   StoredThumbnail,
   StoredVideo,
 } from "../types/api";
 
+export class ApiRequestError extends Error {
+  status: number;
+  errorCode: string;
+
+  constructor(message: string, status: number, errorCode = "") {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.errorCode = errorCode;
+  }
+}
+
 async function parseJson<T>(res: Response): Promise<T> {
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    throw new ApiRequestError(
+      data?.error || `HTTP ${res.status}`,
+      res.status,
+      typeof data?.error_code === "string" ? data.error_code : ""
+    );
   }
   return data as T;
 }
@@ -30,6 +56,12 @@ export async function fetchOutputs(): Promise<StoredVideo[]> {
   const res = await fetch("/api/outputs");
   const data = await parseJson<{ files: StoredVideo[] }>(res);
   return data.files;
+}
+
+export async function fetchOutputThumbnails(sourceId: string): Promise<StoredThumbnail[]> {
+  const res = await fetch(`/api/outputs/thumbnails?source_id=${encodeURIComponent(sourceId)}`);
+  const data = await parseJson<{ thumbnails: StoredThumbnail[] }>(res);
+  return data.thumbnails;
 }
 
 export async function fetchJobs(): Promise<PublishJob[]> {
@@ -143,8 +175,214 @@ export async function cancelGenerateJob(jobId: string): Promise<GenerationJob> {
   return data.job;
 }
 
+export async function pauseGenerateJob(jobId: string): Promise<GenerationJob> {
+  const res = await fetch(`/api/generate/jobs/${encodeURIComponent(jobId)}/pause`, {
+    method: "POST",
+  });
+  const data = await parseJson<{ job: GenerationJob }>(res);
+  return data.job;
+}
+
+export async function resumeGenerateJob(
+  jobId: string,
+  fromScratch = false
+): Promise<GenerationJob> {
+  const res = await fetch(`/api/generate/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from_scratch: fromScratch }),
+  });
+  const data = await parseJson<{ job: GenerationJob }>(res);
+  return data.job;
+}
+
+export async function deleteGenerateJob(jobId: string): Promise<void> {
+  const res = await fetch(`/api/generate/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+  await parseJson<{ ok: boolean }>(res);
+}
+
+export async function batchGenerateJobs(action: GenerationBatchAction): Promise<{
+  ok: boolean;
+  action: string;
+  affected: number;
+  jobs: GenerationJob[];
+}> {
+  const res = await fetch("/api/generate/jobs/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  return parseJson(res);
+}
+
 export async function fetchGeneratedVideos(): Promise<GeneratedVideoItem[]> {
   const res = await fetch("/api/generated-videos");
   const data = await parseJson<{ videos: GeneratedVideoItem[] }>(res);
   return data.videos;
+}
+
+export async function generateAiMetadata(
+  payload: GenerateMetadataPayload
+): Promise<GeneratedMetadataDTO> {
+  const res = await fetch("/api/ai/generate-metadata", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ metadata: GeneratedMetadataDTO }>(res);
+  return data.metadata;
+}
+
+// --- Accounts, Browser Profiles & Multi-Threaded Channel Scanning APIs ---
+
+export async function fetchAccountSettings(): Promise<AccountSettingsDTO> {
+  const res = await fetch("/api/accounts/settings");
+  return parseJson<AccountSettingsDTO>(res);
+}
+
+export async function updateAccountSettings(payload: {
+  browser_provider?: string;
+  donut_api_host?: string;
+  donut_api_key?: string;
+  clear_donut_api_key?: boolean;
+}): Promise<{
+  settings: AccountSettingsDTO;
+  profiles_snapshot: ProfilesSnapshotDTO;
+}> {
+  const res = await fetch("/api/accounts/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJson(res);
+}
+
+export async function fetchProfiles(providerId?: string): Promise<ProfilesSnapshotDTO> {
+  const qs = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : "";
+  const res = await fetch(`/api/profiles${qs}`);
+  return parseJson<ProfilesSnapshotDTO>(res);
+}
+
+export async function createBrowserProfile(
+  payload: CreateProfilePayload
+): Promise<BrowserProfileDTO> {
+  const res = await fetch("/api/profiles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ profile: BrowserProfileDTO }>(res);
+  return data.profile;
+}
+
+export async function startBrowserProfile(
+  profileId: string,
+  options?: { provider_id?: string; open_url?: string }
+): Promise<{
+  ok: boolean;
+  profile: BrowserProfileDTO;
+  opened_url: string;
+  browser_headless: boolean;
+}> {
+  const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(options || {}),
+  });
+  return parseJson(res);
+}
+
+export async function killBrowserProfile(
+  profileId: string,
+  providerId?: string
+): Promise<{ ok: boolean; profile: BrowserProfileDTO }> {
+  const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}/kill`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
+  });
+  return parseJson(res);
+}
+
+export async function deleteBrowserProfile(
+  profileId: string,
+  options?: { provider_id?: string; delete_channels?: boolean }
+): Promise<{ ok: boolean; removed_channels: number }> {
+  const params = new URLSearchParams();
+  if (options?.provider_id) params.set("provider_id", options.provider_id);
+  if (options?.delete_channels) params.set("delete_channels", "1");
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}${qs}`, {
+    method: "DELETE",
+  });
+  return parseJson(res);
+}
+
+export async function openThreadsLoginSession(): Promise<{
+  ok: boolean;
+  profile: BrowserProfileDTO;
+  browser_headless: boolean;
+  message: string;
+}> {
+  const res = await fetch("/api/profiles/threads-login", {
+    method: "POST",
+  });
+  return parseJson(res);
+}
+
+export async function createManualChannel(
+  payload: ManualChannelPayload
+): Promise<SocialChannel> {
+  const res = await fetch("/api/channels", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ channel: SocialChannel }>(res);
+  return data.channel;
+}
+
+export async function deleteChannel(uid: string): Promise<void> {
+  const res = await fetch(`/api/channels/${encodeURIComponent(uid)}`, {
+    method: "DELETE",
+  });
+  await parseJson(res);
+}
+
+export async function bulkDeleteChannels(uids: string[]): Promise<number> {
+  const res = await fetch("/api/channels/bulk-delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ uids }),
+  });
+  const data = await parseJson<{ ok: boolean; removed: number }>(res);
+  return data.removed;
+}
+
+export async function clearChannelQuota(uid: string): Promise<SocialChannel> {
+  const res = await fetch(`/api/channels/${encodeURIComponent(uid)}/clear-quota`, {
+    method: "POST",
+  });
+  const data = await parseJson<{ ok: boolean; channel: SocialChannel }>(res);
+  return data.channel;
+}
+
+export async function fetchScanState(): Promise<ScanStateDTO> {
+  const res = await fetch("/api/channels/scan");
+  const data = await parseJson<{ scan: ScanStateDTO }>(res);
+  return data.scan;
+}
+
+export async function startChannelScan(
+  payload: StartScanPayload
+): Promise<ScanStateDTO> {
+  const res = await fetch("/api/channels/scan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ scan: ScanStateDTO }>(res);
+  return data.scan;
 }

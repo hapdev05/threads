@@ -12,6 +12,7 @@ import webbrowser
 
 from aiohttp import web
 
+from ..ai.gemini_client import GeminiClientError, has_gemini_api_key
 from ..core.config import AppSettings, project_root
 from ..services.browser_provider import (
     get_provider,
@@ -22,7 +23,9 @@ from ..services.browser_provider import (
 )
 from ..services.camoufox_provider import CamoufoxProvider
 from ..services.channel_store import PLATFORM_LABELS, ChannelStore, SocialChannel, now_iso
+from ..services.donut_client import DonutPlanRequiredError
 from ..services.donut_provider import DonutProvider
+from .account_manager import AccountManager
 from .generation_manager import GenerationManager
 from .job_manager import JobManager
 from .upload_store import UploadStore
@@ -73,14 +76,102 @@ class _LiveChannelStore:
         channels = {c.uid: c for c in self.list_channels()}
         return [channels[u] for u in uids if u in channels]
 
+    def _reload_if_needed_locked(self) -> None:
+        mtime = self._read_mtime()
+        if mtime != self._last_mtime:
+            self._store.load()
+            self._last_mtime = mtime
+
+    def upsert_manual(self, channel: SocialChannel) -> SocialChannel:
+        with self._lock:
+            self._reload_if_needed_locked()
+            existing = self._store._channels.get(channel.uid)
+            if existing is not None:
+                if not channel.avatar_url and existing.avatar_url:
+                    channel.avatar_url = existing.avatar_url
+                merged_extra = dict(existing.extra)
+                merged_extra.update(channel.extra)
+                channel.extra = merged_extra
+            saved = self._store.upsert(channel)
+            self._last_mtime = self._read_mtime()
+            return saved
+
+    def upsert_scanned(self, channels: list[SocialChannel]) -> int:
+        """Upsert scanned channels while preserving active 24h quota_exhausted_at markers."""
+        if not channels:
+            return 0
+        with self._lock:
+            self._reload_if_needed_locked()
+            for ch in channels:
+                existing = self._store._channels.get(ch.uid)
+                if existing is not None and "quota_exhausted_at" in existing.extra and "quota_exhausted_at" not in ch.extra:
+                    ch.extra["quota_exhausted_at"] = existing.extra["quota_exhausted_at"]
+            count = self._store.upsert_many(channels)
+            self._last_mtime = self._read_mtime()
+            return count
+
+    def remove(self, uid: str) -> bool:
+        with self._lock:
+            self._reload_if_needed_locked()
+            removed = self._store.remove(uid)
+            if removed:
+                self._last_mtime = self._read_mtime()
+            return removed
+
+    def remove_many(self, uids: list[str]) -> int:
+        targets = {u.strip() for u in uids if u and u.strip()}
+        if not targets:
+            return 0
+        with self._lock:
+            self._reload_if_needed_locked()
+            removed = 0
+            for uid in targets:
+                if uid in self._store._channels:
+                    del self._store._channels[uid]
+                    removed += 1
+            if removed > 0:
+                self._store.save()
+                self._last_mtime = self._read_mtime()
+            return removed
+
+    def remove_by_profile(self, provider_id: str, profile_id: str) -> int:
+        clean_pid = profile_id.strip()
+        clean_prov = provider_id.strip().lower()
+        if not clean_pid:
+            return 0
+        with self._lock:
+            self._reload_if_needed_locked()
+            to_delete = [
+                uid
+                for uid, ch in self._store._channels.items()
+                if ch.profile_id == clean_pid
+                and (not clean_prov or (ch.provider_id or "camoufox").lower() == clean_prov)
+            ]
+            for uid in to_delete:
+                del self._store._channels[uid]
+            if to_delete:
+                self._store.save()
+                self._last_mtime = self._read_mtime()
+            return len(to_delete)
+
+    def clear_quota(self, uid: str) -> SocialChannel | None:
+        with self._lock:
+            self._reload_if_needed_locked()
+            ch = self._store._channels.get(uid)
+            if ch is None:
+                return None
+            if "quota_exhausted_at" in ch.extra:
+                ch.extra.pop("quota_exhausted_at", None)
+                self._store.save()
+                self._last_mtime = self._read_mtime()
+            return ch
+
     def sync_quota_state(self, quota_uids: list[str], success_uids: list[str]) -> bool:
         """Persist or clear 24h quota_exhausted_at timestamps on affected channels."""
         if not quota_uids and not success_uids:
             return False
         with self._lock:
-            mtime = self._read_mtime()
-            if mtime != self._last_mtime:
-                self._store.load()
+            self._reload_if_needed_locked()
             by_uid = {c.uid: c for c in self._store.list_channels()}
             changed = False
             stamp = now_iso()
@@ -116,7 +207,7 @@ async def _cors_middleware(request: web.Request, handler):
     origin = request.headers.get("Origin", "")
     if origin.startswith(("http://127.0.0.1:", "http://localhost:")):
         resp.headers["Access-Control-Allow-Origin"] = origin
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return resp
 
@@ -128,6 +219,7 @@ def create_app(
     upload_store: UploadStore | None = None,
     job_manager: JobManager | None = None,
     generation_manager: GenerationManager | None = None,
+    account_manager: AccountManager | None = None,
     dist_dir: Path | None = None,
     register_default_providers: bool = True,
 ) -> web.Application:
@@ -140,18 +232,32 @@ def create_app(
     jobs = job_manager or JobManager()
     gen_mgr = generation_manager or GenerationManager(cfg, emit_event=jobs.emit_event)
 
+    def _serialize_channel(ch: SocialChannel) -> dict:
+        d = ch.to_dict()
+        d["platform_label"] = PLATFORM_LABELS.get(ch.platform, ch.platform.capitalize())
+        d["supported"] = ch.platform in SUPPORTED_PLATFORMS
+        exhausted, exhausted_at = _is_channel_quota_exhausted(ch)
+        d["quota_exhausted"] = exhausted
+        d["quota_exhausted_at"] = exhausted_at
+        return d
+
     def _build_channels_payload() -> list[dict]:
-        ch_list = live_channels.list_channels()
-        out = []
-        for ch in ch_list:
-            d = ch.to_dict()
-            d["platform_label"] = PLATFORM_LABELS.get(ch.platform, ch.platform.capitalize())
-            d["supported"] = ch.platform in SUPPORTED_PLATFORMS
-            exhausted, exhausted_at = _is_channel_quota_exhausted(ch)
-            d["quota_exhausted"] = exhausted
-            d["quota_exhausted_at"] = exhausted_at
-            out.append(d)
-        return out
+        return [_serialize_channel(ch) for ch in live_channels.list_channels()]
+
+    def _on_scanned_channels(discovered: list[SocialChannel]) -> None:
+        if discovered:
+            live_channels.upsert_scanned(discovered)
+            jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+
+    if account_manager is not None:
+        acct_mgr = account_manager
+        acct_mgr.bind_callbacks(on_channels_discovered=_on_scanned_channels, emit_event=jobs.emit_event)
+    else:
+        acct_mgr = AccountManager(
+            cfg,
+            on_channels_discovered=_on_scanned_channels,
+            emit_event=jobs.emit_event,
+        )
 
     def _sync_sidecar_on_publish_finish(job_dict: dict) -> None:
         channels = job_dict.get("channels") or []
@@ -188,6 +294,7 @@ def create_app(
 
     async def on_cleanup(_app: web.Application) -> None:
         jobs.shutdown()
+        acct_mgr.shutdown()
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
@@ -205,6 +312,7 @@ def create_app(
                 "providers": provs,
                 "supported_platforms": sorted(SUPPORTED_PLATFORMS),
                 "browser_headless": resolve_browser_headless(default=False),
+                "ai_configured": has_gemini_api_key(cfg),
             }
         )
 
@@ -219,6 +327,16 @@ def create_app(
     async def handle_outputs(_request: web.Request) -> web.Response:
         files = [v.to_dict() for v in uploads.list_output_videos()]
         return web.json_response({"files": files})
+
+    async def handle_output_thumbnails(request: web.Request) -> web.Response:
+        source_id = request.query.get("source_id", "").strip()
+        if not source_id:
+            return web.json_response({"error": "Thiếu tham số source_id."}, status=400)
+        try:
+            items = uploads.list_threads_thumbnails_for_output(source_id)
+        except (FileNotFoundError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response({"thumbnails": items})
 
     async def handle_upload(request: web.Request) -> web.Response:
         reader = await request.multipart()
@@ -374,7 +492,7 @@ def create_app(
         thumbnail_path: str | None = None
         if thumbnail_id:
             try:
-                thumbnail_path = str(uploads.resolve_thumbnail(thumbnail_id))
+                thumbnail_path = str(uploads.resolve_thumbnail(thumbnail_id, for_publish=True))
             except FileNotFoundError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
 
@@ -404,7 +522,7 @@ def create_app(
 
     def _resolve_retry_paths(orig) -> tuple[str, str | None]:
         stored = uploads.resolve_source(orig.source_type, orig.source_id)
-        thumb_path = str(uploads.resolve_thumbnail(orig.thumbnail_id)) if orig.thumbnail_id else None
+        thumb_path = str(uploads.resolve_thumbnail(orig.thumbnail_id, for_publish=True)) if orig.thumbnail_id else None
         return str(stored.path), thumb_path
 
     async def handle_retry_job(request: web.Request) -> web.Response:
@@ -440,7 +558,10 @@ def create_app(
             max_comments=int(body.get("max_comments") or cfg.max_comments),
             voice_speed=float(body.get("voice_speed") or cfg.voice_speed),
             hide_username=bool(body.get("hide_username", False)),
-            require_review=bool(body.get("require_review", True)),
+            use_offline_normalizer=bool(body.get("use_offline_normalizer", True)),
+            use_ai_normalizer=bool(body.get("use_ai_normalizer", True)),
+            generate_high_ctr_metadata=bool(body.get("generate_high_ctr_metadata", True)),
+            require_review=bool(body.get("require_review", False)),
             layout_dict=body.get("layout") if isinstance(body.get("layout"), dict) else None,
         )
         return web.json_response({"jobs": created}, status=202)
@@ -478,8 +599,346 @@ def create_app(
             return web.json_response({"error": str(exc)}, status=404)
         return web.json_response({"job": job})
 
+    async def handle_pause_gen_job(request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        try:
+            job = gen_mgr.pause_job(job_id)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response({"job": job})
+
+    async def handle_resume_gen_job(request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        from_scratch = bool(
+            (isinstance(body, dict) and body.get("from_scratch"))
+            or request.query.get("from_scratch", "").lower() in ("1", "true", "yes")
+        )
+        try:
+            job = gen_mgr.resume_job(job_id, from_scratch=from_scratch)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response({"job": job})
+
+    async def handle_delete_gen_job(request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        try:
+            gen_mgr.delete_job(job_id)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response({"ok": True, "job_id": job_id})
+
+    async def handle_batch_gen_jobs(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+        action = str(body.get("action") or "").strip()
+        try:
+            result = gen_mgr.batch_action(action)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result)
+
     async def handle_generated_videos(_request: web.Request) -> web.Response:
         return web.json_response({"videos": gen_mgr.list_generated_videos()})
+
+    async def handle_ai_generate_metadata(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+
+        source_type = str(body.get("source_type") or "").strip()
+        source_id = str(body.get("source_id") or "").strip()
+        video_filename = str(body.get("video_filename") or "").strip()
+        current_title = str(body.get("title") or "")
+        current_description = str(body.get("description") or "")
+        raw_kw = body.get("keywords")
+        current_keywords = [str(k).strip() for k in raw_kw if str(k).strip()] if isinstance(raw_kw, list) else None
+        custom_prompt = str(body.get("prompt") or "")
+        raw_plats = body.get("platforms")
+        target_platforms = [str(p).strip() for p in raw_plats if str(p).strip()] if isinstance(raw_plats, list) else None
+
+        if source_type == "upload" and source_id and not video_filename:
+            try:
+                stored_up = uploads.resolve_source("upload", source_id)
+                video_filename = stored_up.filename
+            except Exception:
+                pass
+
+        try:
+            meta = await asyncio.to_thread(
+                gen_mgr.regenerate_metadata_for_publish,
+                source_type=source_type,
+                source_id=source_id,
+                video_filename=video_filename,
+                current_title=current_title,
+                current_description=current_description,
+                current_keywords=current_keywords,
+                custom_prompt=custom_prompt,
+                target_platforms=target_platforms,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except GeminiClientError as exc:
+            status_code = 400 if exc.missing_key else 502
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "error_code": "missing_gemini_key" if exc.missing_key else "gemini_error",
+                },
+                status=status_code,
+            )
+        except Exception as exc:
+            return web.json_response({"error": f"Không thể tạo Metadata High CTR: {exc}"}, status=500)
+
+        return web.json_response({"metadata": meta.to_dict()})
+
+    # --- Accounts, Browser Profiles & Multi-Threaded Channel Scanning Handlers ---
+    async def handle_get_account_settings(_request: web.Request) -> web.Response:
+        return web.json_response(acct_mgr.get_settings_payload())
+
+    async def handle_put_account_settings(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+
+        browser_provider = body.get("browser_provider")
+        donut_api_host = body.get("donut_api_host")
+        donut_api_key = body.get("donut_api_key")
+        clear_key = bool(body.get("clear_donut_api_key", False))
+
+        try:
+            result = await asyncio.to_thread(
+                acct_mgr.update_settings,
+                browser_provider=str(browser_provider) if browser_provider is not None else None,
+                donut_api_host=str(donut_api_host) if donut_api_host is not None else None,
+                donut_api_key=str(donut_api_key) if donut_api_key is not None else None,
+                clear_donut_api_key=clear_key,
+            )
+        except (KeyError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result)
+
+    async def handle_list_profiles(request: web.Request) -> web.Response:
+        provider_id = request.query.get("provider_id", "").strip() or None
+        try:
+            snap = await asyncio.to_thread(acct_mgr.list_profiles_snapshot, provider_id)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(snap)
+
+    async def handle_create_profile(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+
+        name = str(body.get("name", "")).strip()
+        proxy = str(body.get("proxy", "")).strip()
+        os_name = str(body.get("os_name", "macos")).strip() or "macos"
+        provider_id = str(body.get("provider_id", "")).strip() or None
+
+        try:
+            created = await asyncio.to_thread(
+                acct_mgr.create_profile,
+                name,
+                proxy=proxy,
+                os_name=os_name,
+                provider_id=provider_id,
+            )
+        except (ValueError, KeyError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Không thể tạo profile: {exc}"}, status=500)
+        return web.json_response({"profile": created}, status=201)
+
+    async def handle_start_profile(request: web.Request) -> web.Response:
+        profile_id = request.match_info["profile_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        provider_id = str(body.get("provider_id", "")).strip() or request.query.get("provider_id", "").strip() or None
+        open_url = str(body.get("open_url", "")).strip() or None
+
+        try:
+            result = await asyncio.to_thread(
+                acct_mgr.start_profile,
+                profile_id,
+                provider_id=provider_id,
+                open_url=open_url,
+            )
+        except DonutPlanRequiredError as exc:
+            return web.json_response(
+                {"error": str(exc), "error_code": "donut_plan_required"},
+                status=402,
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def handle_kill_profile(request: web.Request) -> web.Response:
+        profile_id = request.match_info["profile_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        provider_id = str(body.get("provider_id", "")).strip() or request.query.get("provider_id", "").strip() or None
+
+        try:
+            result = await asyncio.to_thread(
+                acct_mgr.kill_profile,
+                profile_id,
+                provider_id=provider_id,
+            )
+        except DonutPlanRequiredError as exc:
+            return web.json_response(
+                {"error": str(exc), "error_code": "donut_plan_required"},
+                status=402,
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def handle_delete_profile(request: web.Request) -> web.Response:
+        profile_id = request.match_info["profile_id"]
+        provider_id = request.query.get("provider_id", "").strip() or None
+        delete_channels = request.query.get("delete_channels", "").strip().lower() in ("1", "true", "yes")
+        resolved_prov = (provider_id or cfg.browser_provider or "camoufox").strip().lower()
+
+        try:
+            await asyncio.to_thread(
+                acct_mgr.delete_profile,
+                profile_id,
+                provider_id=provider_id,
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except (ValueError, RuntimeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+
+        removed_channels = 0
+        if delete_channels:
+            removed_channels = live_channels.remove_by_profile(resolved_prov, profile_id)
+            if removed_channels > 0:
+                jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+
+        return web.json_response({"ok": True, "removed_channels": removed_channels})
+
+    async def handle_threads_login(_request: web.Request) -> web.Response:
+        try:
+            result = await asyncio.to_thread(acct_mgr.open_threads_login)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def handle_add_channel(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+
+        platform = str(body.get("platform", "")).strip().lower()
+        profile_id = str(body.get("profile_id", "")).strip()
+        provider_id = str(body.get("provider_id", "") or cfg.browser_provider or "camoufox").strip().lower()
+        account_id = str(body.get("account_id", "")).strip()
+        display_name = str(body.get("display_name", "")).strip()
+        handle = str(body.get("handle", "")).strip()
+
+        if platform not in PLATFORM_LABELS:
+            return web.json_response({"error": f"Nền tảng '{platform}' không hợp lệ."}, status=400)
+        if not profile_id or not account_id or not display_name:
+            return web.json_response(
+                {"error": "Vui lòng chọn Profile chủ quản và nhập đầy đủ Account ID, Tên kênh."},
+                status=400,
+            )
+        if handle and not handle.startswith("@") and platform in ("youtube", "tiktok", "threads", "instagram"):
+            handle = f"@{handle}"
+
+        ch = SocialChannel(
+            platform=platform,
+            account_id=account_id,
+            display_name=display_name,
+            handle=handle,
+            profile_id=profile_id,
+            provider_id=provider_id,
+        )
+        saved = live_channels.upsert_manual(ch)
+        jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+        return web.json_response({"channel": _serialize_channel(saved)}, status=201)
+
+    async def handle_delete_channel(request: web.Request) -> web.Response:
+        uid = request.match_info["uid"]
+        if not live_channels.remove(uid):
+            return web.json_response({"error": "Không tìm thấy kênh cần xóa."}, status=404)
+        jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+        return web.json_response({"ok": True})
+
+    async def handle_bulk_delete_channels(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+        uids = [str(u).strip() for u in (body.get("uids") or []) if str(u).strip()]
+        if not uids:
+            return web.json_response({"error": "Danh sách kênh cần xóa đang trống."}, status=400)
+        removed = live_channels.remove_many(uids)
+        if removed > 0:
+            jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+        return web.json_response({"ok": True, "removed": removed})
+
+    async def handle_clear_channel_quota(request: web.Request) -> web.Response:
+        uid = request.match_info["uid"]
+        ch = live_channels.clear_quota(uid)
+        if ch is None:
+            return web.json_response({"error": "Không tìm thấy kênh."}, status=404)
+        jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+        return web.json_response({"ok": True, "channel": _serialize_channel(ch)})
+
+    async def handle_get_scan_state(_request: web.Request) -> web.Response:
+        return web.json_response({"scan": acct_mgr.get_scan_state()})
+
+    async def handle_start_scan(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        provider_id = str(body.get("provider_id", "")).strip() or None
+        raw_pids = body.get("profile_ids")
+        profile_ids = [str(x).strip() for x in raw_pids if str(x).strip()] if isinstance(raw_pids, list) else None
+        raw_plats = body.get("platforms")
+        platforms = [str(x).strip() for x in raw_plats if str(x).strip()] if isinstance(raw_plats, list) else None
+        concurrency = int(body.get("concurrency") or 2)
+
+        try:
+            scan_snap = await asyncio.to_thread(
+                acct_mgr.start_scan,
+                provider_id=provider_id,
+                profile_ids=profile_ids,
+                platforms=platforms,
+                concurrency=concurrency,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response({"scan": scan_snap}, status=202)
 
     async def handle_events(request: web.Request) -> web.StreamResponse:
         resp = web.StreamResponse(
@@ -499,6 +958,7 @@ def create_app(
                     "jobs": jobs.list_jobs(),
                     "gen_jobs": gen_mgr.list_jobs(),
                     "generated_videos": gen_mgr.list_generated_videos(),
+                    "scan_state": acct_mgr.get_scan_state(),
                 },
                 ensure_ascii=False,
             )
@@ -541,8 +1001,25 @@ def create_app(
         return web.Response(text="index.html not found", status=404)
 
     app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/accounts/settings", handle_get_account_settings)
+    app.router.add_put("/api/accounts/settings", handle_put_account_settings)
+    app.router.add_get("/api/profiles", handle_list_profiles)
+    app.router.add_post("/api/profiles", handle_create_profile)
+    app.router.add_post("/api/profiles/threads-login", handle_threads_login)
+    app.router.add_post("/api/profiles/{profile_id}/start", handle_start_profile)
+    app.router.add_post("/api/profiles/{profile_id}/kill", handle_kill_profile)
+    app.router.add_delete("/api/profiles/{profile_id}", handle_delete_profile)
+
     app.router.add_get("/api/channels", handle_channels)
+    app.router.add_post("/api/channels", handle_add_channel)
+    app.router.add_get("/api/channels/scan", handle_get_scan_state)
+    app.router.add_post("/api/channels/scan", handle_start_scan)
+    app.router.add_post("/api/channels/bulk-delete", handle_bulk_delete_channels)
+    app.router.add_post("/api/channels/{uid}/clear-quota", handle_clear_channel_quota)
+    app.router.add_delete("/api/channels/{uid}", handle_delete_channel)
+
     app.router.add_get("/api/outputs", handle_outputs)
+    app.router.add_get("/api/outputs/thumbnails", handle_output_thumbnails)
     app.router.add_post("/api/uploads", handle_upload)
     app.router.add_get("/api/media/preview", handle_preview)
     app.router.add_post("/api/thumbnails", handle_thumbnail_upload)
@@ -554,10 +1031,15 @@ def create_app(
     app.router.add_post("/api/jobs/{job_id}/retry", handle_retry_job)
     app.router.add_post("/api/generate", handle_generate)
     app.router.add_get("/api/generate/jobs", handle_list_gen_jobs)
+    app.router.add_post("/api/generate/jobs/batch", handle_batch_gen_jobs)
     app.router.add_get("/api/generate/jobs/{job_id}", handle_get_gen_job)
+    app.router.add_delete("/api/generate/jobs/{job_id}", handle_delete_gen_job)
     app.router.add_post("/api/generate/jobs/{job_id}/approve", handle_approve_gen_job)
+    app.router.add_post("/api/generate/jobs/{job_id}/pause", handle_pause_gen_job)
+    app.router.add_post("/api/generate/jobs/{job_id}/resume", handle_resume_gen_job)
     app.router.add_post("/api/generate/jobs/{job_id}/cancel", handle_cancel_gen_job)
     app.router.add_get("/api/generated-videos", handle_generated_videos)
+    app.router.add_post("/api/ai/generate-metadata", handle_ai_generate_metadata)
 
     app.router.add_get("/", handle_spa)
     app.router.add_get("/{tail:.*}", handle_spa)

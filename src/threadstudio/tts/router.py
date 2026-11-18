@@ -5,14 +5,58 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import random
+import re
 import subprocess
+import threading
+import time
+from typing import Callable
 import urllib.request
 import wave
 
 from ..core.ffmpeg_utils import get_ffmpeg_cmd
-from ..core.models import SegmentItem, VoiceAssignMode
+from ..core.models import SegmentItem, VoiceAssignMode, ensure_root_first
+
+logger = logging.getLogger("threadstudio.tts")
+
+# Global rate-limiter across all concurrent jobs to prevent CapCut SAMI `40200011 ExceededQPSQuota`
+_CAPCUT_GLOBAL_SEM = threading.Semaphore(2)
+_CAPCUT_PACING_LOCK = threading.Lock()
+_LAST_CAPCUT_CALL_TS = 0.0
+_MIN_CAPCUT_INTERVAL_SEC = 0.28
+
+
+class TTSAbortedError(RuntimeError):
+    """Raised when a TTS batch is cooperatively paused or cancelled."""
+
+
+def _pace_capcut_dispatch() -> None:
+    global _LAST_CAPCUT_CALL_TS
+    with _CAPCUT_PACING_LOCK:
+        now = time.monotonic()
+        wait_sec = _MIN_CAPCUT_INTERVAL_SEC - (now - _LAST_CAPCUT_CALL_TS)
+        if wait_sec > 0:
+            time.sleep(wait_sec)
+        _LAST_CAPCUT_CALL_TS = time.monotonic()
+
+
+def format_tts_error(exc: Exception) -> str:
+    """Sanitize raw CapCut/Edge/FFmpeg exception payloads into concise Vietnamese messages."""
+    raw = str(exc or "").strip()
+    if "ExceededQPSQuota" in raw or "40200011" in raw:
+        return "Vượt giới hạn tốc độ đọc giọng CapCut (QPS Quota) — bấm Thử lại để đọc tiếp các câu còn thiếu."
+    if "timeout" in raw.lower() or "timed out" in raw.lower():
+        return "Quá thời gian chờ phản hồi từ máy chủ tạo giọng đọc (Timeout)."
+    # Strip verbose Python dict dumps like `{'ret': '0', ...}`
+    raw_no_dict = re.sub(r"\{['\"].+\}", "", raw).strip(" :-")
+    cleaned = raw_no_dict or raw
+    return cleaned[:120] + ("…" if len(cleaned) > 120 else "")
+
+
+def _is_male_voice_hint(voice_str: str) -> bool:
+    return any(k in voice_str for k in ("BV075", "BV560", "Nam", "Đăng", "Minh", "Adam", "male"))
 
 
 @dataclass(frozen=True)
@@ -125,8 +169,12 @@ class TTSRouter:
         out_wav: Path,
         *,
         speed: float = 1.20,
+        should_abort: Callable[[], bool] | None = None,
     ) -> float:
-        """Synthesize one text snippet into a 44.1kHz stereo WAV and return duration in seconds."""
+        """Synthesize one text snippet into a 44.1kHz stereo WAV with cross-provider failover."""
+        if should_abort and should_abort():
+            raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         raw_tmp = out_wav.with_suffix(".raw_tts.mp3")
         provider, _, raw_voice = voice_full_id.partition(":")
@@ -135,24 +183,45 @@ class TTSRouter:
 
         clean_text = text.strip() or "..."
         used_native_speed = False
+        is_male = _is_male_voice_hint(raw_voice)
+        fallback_edge_voice = "vi-VN-NamMinhNeural" if is_male else "vi-VN-HoaiMyNeural"
+        fallback_cc_voice = "BV075_streaming" if is_male else "BV421_vivn_streaming"
 
         try:
             if provider == "capcut":
-                self._synth_capcut(clean_text, raw_voice, raw_tmp)
+                self._synth_capcut(clean_text, raw_voice, raw_tmp, should_abort=should_abort)
             elif provider == "vieneu":
                 self._synth_vieneu(clean_text, raw_voice, raw_tmp)
             else:
                 self._synth_edge(clean_text, raw_voice, raw_tmp, speed=speed)
                 used_native_speed = True
-        except Exception:
-            # Resilient fallback to verified live CapCut streaming voices so clock-skew or offline models never fail a batch
-            fallback_cc = (
-                "BV075_streaming"
-                if any(k in raw_voice for k in ("Nam", "Đăng", "Minh", "Adam", "male"))
-                else "BV421_vivn_streaming"
-            )
-            self._synth_capcut(clean_text, fallback_cc, raw_tmp)
-            used_native_speed = False
+        except TTSAbortedError:
+            raise
+        except Exception as primary_exc:
+            if should_abort and should_abort():
+                raise TTSAbortedError("Đã dừng tạo giọng đọc.") from primary_exc
+            try:
+                if provider == "capcut":
+                    # Cross-provider fallback to Edge-TTS so CapCut QPS quota locks never fail a job!
+                    logger.warning(
+                        "CapCut TTS (%s) lỗi (%s) — chuyển đoạn này sang giọng dự phòng Edge (%s).",
+                        raw_voice,
+                        format_tts_error(primary_exc),
+                        fallback_edge_voice,
+                    )
+                    self._synth_edge(clean_text, fallback_edge_voice, raw_tmp, speed=speed)
+                    used_native_speed = True
+                else:
+                    self._synth_capcut(clean_text, fallback_cc_voice, raw_tmp, should_abort=should_abort)
+                    used_native_speed = False
+            except TTSAbortedError:
+                raise
+            except Exception as secondary_exc:
+                raise RuntimeError(format_tts_error(primary_exc or secondary_exc)) from secondary_exc
+
+        if should_abort and should_abort():
+            raw_tmp.unlink(missing_ok=True)
+            raise TTSAbortedError("Đã dừng tạo giọng đọc.")
 
         effective_speed = 1.0 if used_native_speed else speed
         _normalize_to_wav(raw_tmp, out_wav, speed=effective_speed)
@@ -169,28 +238,73 @@ class TTSRouter:
         *,
         speed: float = 1.20,
         max_workers: int = 4,
+        on_progress: Callable[[int, int], None] | None = None,
+        reuse_existing: bool = True,
+        should_abort: Callable[[], bool] | None = None,
     ) -> float:
-        """Synthesize all enabled segments concurrently and build contiguous timeline."""
+        """Synthesize enabled segments concurrently (reusing cached WAVs on resume) and build timeline."""
         audio_dir.mkdir(parents=True, exist_ok=True)
-        enabled = [s for s in segments if s.enabled and (s.spoken_text.strip() or s.raw_text.strip())]
+        ordered = ensure_root_first(segments)
+        enabled = [s for s in ordered if s.enabled and (s.spoken_text.strip() or s.raw_text.strip())]
         if not enabled:
             raise RuntimeError("Không có đoạn nội dung nào được bật để tạo giọng đọc.")
 
-        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-            futs = {}
-            for idx, seg in enumerate(enabled):
-                txt = seg.spoken_text.strip() or seg.raw_text.strip()
-                wav_path = audio_dir / f"{idx:02d}_{seg.seg_id}.wav"
-                fut = pool.submit(self.synthesize_single, txt, seg.voice_id, wav_path, speed=speed)
-                futs[fut] = (seg, wav_path)
+        total = len(enabled)
+        completed = 0
+        pending_items: list[tuple[int, SegmentItem, Path, str]] = []
 
-            for fut in as_completed(futs):
-                seg, wav_path = futs[fut]
-                dur = fut.result()
-                seg.audio_wav_path = str(wav_path)
-                seg.duration_sec = round(max(0.4, dur), 3)
+        for idx, seg in enumerate(enabled):
+            if should_abort and should_abort():
+                raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+            txt = seg.spoken_text.strip() or seg.raw_text.strip()
+            wav_path = audio_dir / f"{idx:02d}_{seg.seg_id}.wav"
+            if reuse_existing and wav_path.is_file() and wav_path.stat().st_size > 1024:
+                try:
+                    cached_dur = wav_duration_sec(wav_path)
+                    if cached_dur >= 0.25:
+                        seg.audio_wav_path = str(wav_path)
+                        seg.duration_sec = round(max(0.4, cached_dur), 3)
+                        completed += 1
+                        if on_progress:
+                            on_progress(completed, total)
+                        continue
+                except Exception:
+                    pass
+            pending_items.append((idx, seg, wav_path, txt))
 
-        # Build timeline timestamps with a natural 0.18s breather pause between comments
+        if pending_items:
+            pool = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(pending_items))))
+            try:
+                futs = {
+                    pool.submit(
+                        self.synthesize_single,
+                        txt,
+                        seg.voice_id,
+                        wav_path,
+                        speed=speed,
+                        should_abort=should_abort,
+                    ): (seg, wav_path)
+                    for _idx, seg, wav_path, txt in pending_items
+                }
+
+                for fut in as_completed(futs):
+                    if should_abort and should_abort():
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+                    seg, wav_path = futs[fut]
+                    dur = fut.result()
+                    seg.audio_wav_path = str(wav_path)
+                    seg.duration_sec = round(max(0.4, dur), 3)
+                    completed += 1
+                    if on_progress:
+                        on_progress(completed, total)
+            except Exception:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+
+        # Build timeline timestamps in strict root-first order with a natural 0.18s breather pause
         pause_sec = 0.18
         cursor = 0.0
         for i, seg in enumerate(enabled):
@@ -203,15 +317,52 @@ class TTSRouter:
 
     # ---- Provider implementations ----
 
-    def _synth_capcut(self, text: str, voice_type: str, dest: Path) -> None:
+    def _synth_capcut(
+        self,
+        text: str,
+        voice_type: str,
+        dest: Path,
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> None:
         from capcut_tts_api import CapCutClient
 
         device_arg = self.capcut_device_json if self.capcut_device_json and Path(self.capcut_device_json).exists() else None
-        client = CapCutClient(device=device_arg, timeout=45)
-        result = client.generate_speech(text, voice=voice_type, timeout=120)
-        client.download_tts_audio(result, str(dest))
-        if not dest.exists() or dest.stat().st_size < 100:
-            raise RuntimeError(f"CapCut TTS returned empty artifact for {voice_type}")
+        max_attempts = 3
+        last_exc: Exception | None = None
+
+        for attempt in range(max_attempts):
+            if should_abort and should_abort():
+                raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+            with _CAPCUT_GLOBAL_SEM:
+                if should_abort and should_abort():
+                    raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+                _pace_capcut_dispatch()
+                try:
+                    client = CapCutClient(device=device_arg, timeout=35)
+                    result = client.generate_speech(text, voice=voice_type, timeout=90)
+                    client.download_tts_audio(result, str(dest))
+                    if not dest.exists() or dest.stat().st_size < 100:
+                        raise RuntimeError(f"CapCut TTS trả về file rỗng cho giọng {voice_type}")
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    raw_msg = str(exc)
+                    is_qps = "ExceededQPSQuota" in raw_msg or "40200011" in raw_msg or "429" in raw_msg
+                    if attempt + 1 >= max_attempts:
+                        break
+                    backoff = (1.25 * (2 ** attempt) if is_qps else 0.9 * (attempt + 1)) + random.uniform(0.12, 0.45)
+
+            # Sleep OUTSIDE the semaphore so other non-throttled tasks or abort checks proceed smoothly
+            end_sleep = time.monotonic() + backoff
+            while time.monotonic() < end_sleep:
+                if should_abort and should_abort():
+                    raise TTSAbortedError("Đã dừng tạo giọng đọc.")
+                time.sleep(min(0.2, max(0.02, end_sleep - time.monotonic())))
+
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Không thể gọi CapCut TTS.")
 
     def _synth_edge(self, text: str, voice_name: str, dest: Path, *, speed: float = 1.20) -> None:
         import edge_tts

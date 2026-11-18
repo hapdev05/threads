@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from ..core.models import LayoutConfig, SegmentItem
+from ..core.models import LayoutConfig, SegmentItem, ensure_root_first
 
 _REGULAR_FONT_CANDIDATES = [
     "/System/Library/Fonts/HelveticaNeue.ttc",
@@ -338,9 +338,10 @@ def render_threads_card_pil(seg: SegmentItem, layout: LayoutConfig, *, base_widt
 
 
 def render_cards_for_job_pil(segments: list[SegmentItem], layout: LayoutConfig, cards_dir: Path) -> None:
-    """Render all enabled segments to PNG files using pure Pillow (thread-safe, headless)."""
+    """Render all enabled segments to PNG files using pure Pillow (root post always index 0)."""
     cards_dir.mkdir(parents=True, exist_ok=True)
-    for idx, seg in enumerate(segments):
+    ordered = ensure_root_first(segments)
+    for idx, seg in enumerate(ordered):
         if not seg.enabled:
             continue
         img = render_threads_card_pil(seg, layout, base_width=920)

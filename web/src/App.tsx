@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Clapperboard, Film, Moon, Send, Sun, X } from "lucide-react";
+import { AlertTriangle, Clapperboard, Film, Moon, Send, Sun, Users, X } from "lucide-react";
 import {
   approveGenerateJob,
+  batchGenerateJobs,
   cancelGenerateJob,
+  deleteGenerateJob,
   fetchChannels,
   fetchGeneratedVideos,
   fetchGenerateJobs,
   fetchJobs,
   fetchOutputs,
+  fetchOutputThumbnails,
+  pauseGenerateJob,
+  resumeGenerateJob,
   retryPublishJob,
   submitPublishJob,
 } from "./api/client";
+import { AccountsPage } from "./components/AccountsPage";
 import { ChannelSelector } from "./components/ChannelSelector";
 import { JobQueuePanel } from "./components/JobQueuePanel";
 import { MetadataForm } from "./components/MetadataForm";
@@ -19,9 +25,12 @@ import { ThreadsGeneratorPage } from "./components/ThreadsGeneratorPage";
 import { VideoPicker } from "./components/VideoPicker";
 import type {
   GeneratedVideoItem,
+  GenerationBatchAction,
   GenerationJob,
   MetadataPreset,
+  ProfilesSnapshotDTO,
   PublishJob,
+  ScanStateDTO,
   SegmentItemDTO,
   SocialChannel,
   StoredThumbnail,
@@ -41,7 +50,7 @@ function loadPresets(): MetadataPreset[] {
 }
 
 export function App() {
-  const [activePage, setActivePage] = useState<"generate" | "publish">("generate");
+  const [activePage, setActivePage] = useState<"generate" | "publish" | "accounts">("generate");
   const [theme, setTheme] = useState<"dark" | "light">(
     () => (localStorage.getItem(THEME_STORAGE_KEY) as "dark" | "light") || "dark"
   );
@@ -50,9 +59,14 @@ export function App() {
   const [channels, setChannels] = useState<SocialChannel[]>([]);
   const [loadingChannels, setLoadingChannels] = useState(false);
   const [selectedUids, setSelectedUids] = useState<string[]>([]);
+  const [liveScanState, setLiveScanState] = useState<ScanStateDTO | null>(null);
+  const [liveProfilesSnap, setLiveProfilesSnap] = useState<ProfilesSnapshotDTO | null>(null);
 
   const [outputs, setOutputs] = useState<StoredVideo[]>([]);
   const [selectedVideo, setSelectedVideo] = useState<StoredVideo | null>(null);
+  const [localVideoPreviewUrl, setLocalVideoPreviewUrl] = useState("");
+  const [availableThumbnails, setAvailableThumbnails] = useState<StoredThumbnail[]>([]);
+  const [loadingThumbnails, setLoadingThumbnails] = useState(false);
 
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -126,6 +140,39 @@ export function App() {
   }, [loadChannels, loadOutputs, loadGeneratedVideos]);
 
   useEffect(() => {
+    if (!selectedVideo || selectedVideo.source_type !== "output") {
+      setAvailableThumbnails([]);
+      setThumbnail(null);
+      setLoadingThumbnails(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingThumbnails(true);
+    setAvailableThumbnails([]);
+    setThumbnail(null);
+
+    void fetchOutputThumbnails(selectedVideo.source_id)
+      .then((list) => {
+        if (cancelled) return;
+        setAvailableThumbnails(list);
+        setThumbnail(list.length > 0 ? list[0] : null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAvailableThumbnails([]);
+        setThumbnail(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingThumbnails(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedVideo?.source_type, selectedVideo?.source_id]);
+
+  useEffect(() => {
     const es = new EventSource("/api/jobs/events");
 
     es.onopen = () => setSseConnected(true);
@@ -137,10 +184,12 @@ export function App() {
         jobs?: PublishJob[];
         gen_jobs?: GenerationJob[];
         generated_videos?: GeneratedVideoItem[];
+        scan_state?: ScanStateDTO;
       };
       if (data.jobs) setJobs(data.jobs);
       if (data.gen_jobs) setGenJobs(data.gen_jobs);
       if (data.generated_videos) setGeneratedVideos(data.generated_videos);
+      if (data.scan_state) setLiveScanState(data.scan_state);
     });
 
     es.addEventListener("job_created", (evt) => {
@@ -172,6 +221,16 @@ export function App() {
       if (data.channels) setChannels(data.channels);
     });
 
+    es.addEventListener("scan_updated", (evt) => {
+      const data = JSON.parse((evt as MessageEvent).data) as ScanStateDTO;
+      setLiveScanState(data);
+    });
+
+    es.addEventListener("profiles_updated", (evt) => {
+      const data = JSON.parse((evt as MessageEvent).data) as ProfilesSnapshotDTO;
+      setLiveProfilesSnap(data);
+    });
+
     es.addEventListener("job_log", (evt) => {
       const { job_id, line } = JSON.parse((evt as MessageEvent).data) as {
         job_id: string;
@@ -197,6 +256,20 @@ export function App() {
           ? prev.map((item) => (item.job_id === g.job_id ? g : item))
           : [g, ...prev];
       });
+    });
+
+    es.addEventListener("gen_job_deleted", (evt) => {
+      const data = JSON.parse((evt as MessageEvent).data) as { job_id?: string };
+      if (data.job_id) {
+        setGenJobs((prev) => prev.filter((item) => item.job_id !== data.job_id));
+      }
+    });
+
+    es.addEventListener("gen_jobs_snapshot", (evt) => {
+      const data = JSON.parse((evt as MessageEvent).data) as { gen_jobs?: GenerationJob[] };
+      if (data.gen_jobs) {
+        setGenJobs(data.gen_jobs);
+      }
     });
 
     es.addEventListener("generated_videos_updated", (evt) => {
@@ -284,7 +357,44 @@ export function App() {
     }
   };
 
+  const handlePauseGenJob = async (jobId: string) => {
+    try {
+      const updated = await pauseGenerateJob(jobId);
+      setGenJobs((prev) => prev.map((g) => (g.job_id === updated.job_id ? updated : g)));
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleResumeGenJob = async (jobId: string, fromScratch = false) => {
+    try {
+      const updated = await resumeGenerateJob(jobId, fromScratch);
+      setGenJobs((prev) => prev.map((g) => (g.job_id === updated.job_id ? updated : g)));
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleDeleteGenJob = async (jobId: string) => {
+    try {
+      await deleteGenerateJob(jobId);
+      setGenJobs((prev) => prev.filter((g) => g.job_id !== jobId));
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleBatchGenJobs = async (action: GenerationBatchAction) => {
+    try {
+      const res = await batchGenerateJobs(action);
+      setGenJobs(res.jobs);
+    } catch {
+      // Ignore
+    }
+  };
+
   const handleSelectGeneratedForPublish = (item: GeneratedVideoItem) => {
+    setLocalVideoPreviewUrl("");
     setSelectedVideo({
       source_type: "output",
       source_id: item.video_rel_path,
@@ -299,7 +409,32 @@ export function App() {
     setActivePage("publish");
   };
 
+  const videoPreviewUrl =
+    selectedVideo?.source_type === "upload" && localVideoPreviewUrl
+      ? localVideoPreviewUrl
+      : selectedVideo?.preview_url || "";
+
   const pendingGenCount = generatedVideos.filter((v) => v.publish_status === "pending").length;
+  const activeBgCount =
+    jobs.filter((j) => j.status === "running" || j.status === "queued").length +
+    genJobs.filter(
+      (g) =>
+        g.stage === "queued" ||
+        g.stage === "scraping" ||
+        g.stage === "normalizing" ||
+        g.stage === "awaiting_review" ||
+        g.stage === "generating_metadata" ||
+        g.stage === "synthesizing" ||
+        g.stage === "rendering"
+    ).length;
+
+  const selectedPlatforms = Array.from(
+    new Set(
+      channels
+        .filter((ch) => selectedUids.includes(ch.uid))
+        .map((ch) => ch.platform_label || ch.platform)
+    )
+  );
 
   return (
     <div className="app-shell">
@@ -310,7 +445,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Threads Studio · Web Portal</div>
-            <div className="brand-sub">Tạo Video Threads & Đăng Đa Nền Tảng (Port 8081)</div>
+            <div className="brand-sub">Tạo Video Threads, Quản Lý Kênh &amp; Đăng Đa Nền Tảng (Port 8081)</div>
           </div>
         </div>
 
@@ -332,12 +467,25 @@ export function App() {
             <Send size={15} />
             Đăng Video Đa Kênh
           </button>
+          <button
+            type="button"
+            className={`nav-tab ${activePage === "accounts" ? "active" : ""}`}
+            onClick={() => setActivePage("accounts")}
+          >
+            <Users size={15} />
+            Tài Khoản &amp; Profile
+            {channels.length > 0 && <span className="nav-badge">{channels.length}</span>}
+          </button>
         </nav>
 
         <div className="topbar-actions">
           <span className={`sse-pill ${sseConnected ? "" : "offline"}`}>
             <span className="sse-dot" />
-            {sseConnected ? "Live Queue" : "Mất kết nối"}
+            {sseConnected
+              ? activeBgCount > 0
+                ? `Live Queue (${activeBgCount})`
+                : "Live Queue"
+              : "Mất kết nối"}
           </span>
 
           <button
@@ -352,8 +500,21 @@ export function App() {
         </div>
       </header>
 
-      <main className="workspace">
-        {activePage === "generate" ? (
+      <main className={`workspace ${activePage === "accounts" ? "workspace-full" : ""}`}>
+        {activePage === "accounts" ? (
+          <AccountsPage
+            channels={channels}
+            loadingChannels={loadingChannels}
+            externalScanState={liveScanState}
+            externalProfilesSnapshot={liveProfilesSnap}
+            onRefreshChannels={() => void loadChannels()}
+            onChannelsMutated={() => void loadChannels()}
+            onJumpToPublish={(uids) => {
+              setSelectedUids(uids);
+              setActivePage("publish");
+            }}
+          />
+        ) : activePage === "generate" ? (
           <ThreadsGeneratorPage
             generatedVideos={generatedVideos}
             onJobsCreated={(created) =>
@@ -372,11 +533,25 @@ export function App() {
               outputs={outputs}
               onSelectVideo={(v) => {
                 setSelectedVideo(v);
+                if (v.source_type === "output") {
+                  const matchedSidecar = generatedVideos.find(
+                    (gv) => gv.video_rel_path === v.source_id
+                  );
+                  if (matchedSidecar) {
+                    setTitle(matchedSidecar.title);
+                    setDescription(matchedSidecar.description);
+                    if (matchedSidecar.keywords.length > 0) {
+                      setKeywords(matchedSidecar.keywords);
+                    }
+                    return;
+                  }
+                }
                 if (!title.trim()) {
                   setTitle(v.filename.replace(/\.[^.]+$/, ""));
                 }
               }}
               onRefreshOutputs={() => void loadOutputs()}
+              onLocalPreviewChange={setLocalVideoPreviewUrl}
             />
 
             <ChannelSelector
@@ -385,11 +560,17 @@ export function App() {
               loading={loadingChannels}
               onChange={setSelectedUids}
               onRefresh={() => void loadChannels()}
+              onOpenAccounts={() => setActivePage("accounts")}
             />
 
             {submitError && <div className="alert-error">{submitError}</div>}
 
             <MetadataForm
+              selectedVideo={selectedVideo}
+              selectedPlatforms={selectedPlatforms}
+              videoPreviewUrl={videoPreviewUrl}
+              availableThumbnails={availableThumbnails}
+              loadingThumbnails={loadingThumbnails}
               title={title}
               description={description}
               keywords={keywords}
@@ -397,7 +578,6 @@ export function App() {
               publishAt={publishAt}
               dryRun={dryRun}
               thumbnail={thumbnail}
-              hasVideo={Boolean(selectedVideo)}
               canSubmit={Boolean(selectedVideo && selectedUids.length > 0)}
               submitting={submitting}
               presets={presets}
@@ -415,13 +595,19 @@ export function App() {
           </div>
         )}
 
-        <JobQueuePanel
-          jobs={jobs}
-          genJobs={genJobs}
-          onRetryJob={(id, includeQuota) => void handleRetry(id, includeQuota)}
-          onOpenReview={(g) => setReviewingJob(g)}
-          onCancelGenJob={(id) => void handleCancelGenJob(id)}
-        />
+        {activePage !== "accounts" && (
+          <JobQueuePanel
+            jobs={jobs}
+            genJobs={genJobs}
+            onRetryJob={(id, includeQuota) => void handleRetry(id, includeQuota)}
+            onOpenReview={(g) => setReviewingJob(g)}
+            onPauseGenJob={(id) => void handlePauseGenJob(id)}
+            onResumeGenJob={(id, fromScratch) => void handleResumeGenJob(id, fromScratch)}
+            onCancelGenJob={(id) => void handleCancelGenJob(id)}
+            onDeleteGenJob={(id) => void handleDeleteGenJob(id)}
+            onBatchGenJobs={(act) => void handleBatchGenJobs(act)}
+          />
+        )}
       </main>
 
       {quotaToasts.length > 0 && (

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Play } from "lucide-react";
 import { submitGenerateJobs } from "../api/client";
 import type {
@@ -15,6 +15,43 @@ interface ThreadsGeneratorPageProps {
   onJobsCreated: (jobs: GenerationJob[]) => void;
   onRefreshVideos: () => void;
   onSelectForPublish: (video: GeneratedVideoItem) => void;
+}
+
+interface StoredGenFlags {
+  hideUsername: boolean;
+  useOfflineNormalizer: boolean;
+  useAiNormalizer: boolean;
+  generateHighCtrMetadata: boolean;
+  requireReview: boolean;
+}
+
+const GEN_FLAGS_STORAGE_KEY = "ts_web_gen_flags_v1";
+
+const DEFAULT_FLAGS: StoredGenFlags = {
+  hideUsername: false,
+  useOfflineNormalizer: true,
+  useAiNormalizer: true,
+  generateHighCtrMetadata: true,
+  requireReview: false,
+};
+
+function loadInitialFlags(): StoredGenFlags {
+  try {
+    const raw = localStorage.getItem(GEN_FLAGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_FLAGS;
+    const parsed = JSON.parse(raw) as Partial<StoredGenFlags>;
+    return {
+      hideUsername: Boolean(parsed.hideUsername ?? DEFAULT_FLAGS.hideUsername),
+      useOfflineNormalizer: Boolean(parsed.useOfflineNormalizer ?? DEFAULT_FLAGS.useOfflineNormalizer),
+      useAiNormalizer: Boolean(parsed.useAiNormalizer ?? DEFAULT_FLAGS.useAiNormalizer),
+      generateHighCtrMetadata: Boolean(
+        parsed.generateHighCtrMetadata ?? DEFAULT_FLAGS.generateHighCtrMetadata
+      ),
+      requireReview: Boolean(parsed.requireReview ?? DEFAULT_FLAGS.requireReview),
+    };
+  } catch {
+    return DEFAULT_FLAGS;
+  }
 }
 
 const DEFAULT_LAYOUT: LayoutConfig = {
@@ -43,11 +80,22 @@ export function ThreadsGeneratorPage({
   const [commentMode, setCommentMode] = useState<CommentMode>("top_likes_no_author");
   const [maxComments, setMaxComments] = useState(8);
   const [voiceSpeed, setVoiceSpeed] = useState(1.25);
-  const [hideUsername, setHideUsername] = useState(false);
-  const [requireReview, setRequireReview] = useState(true);
-  const [layout, setLayout] = useState<LayoutConfig>(DEFAULT_LAYOUT);
+
+  const [flags, setFlags] = useState<StoredGenFlags>(loadInitialFlags);
+  const [layout, setLayout] = useState<LayoutConfig>(() => ({
+    ...DEFAULT_LAYOUT,
+    hide_username: loadInitialFlags().hideUsername,
+  }));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(GEN_FLAGS_STORAGE_KEY, JSON.stringify(flags));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [flags]);
 
   const parsedUrls = urlsText
     .split(/\r?\n/)
@@ -64,9 +112,12 @@ export function ThreadsGeneratorPage({
         comment_mode: commentMode,
         max_comments: maxComments,
         voice_speed: voiceSpeed,
-        hide_username: hideUsername,
-        require_review: requireReview,
-        layout: { ...layout, hide_username: hideUsername },
+        hide_username: flags.hideUsername,
+        use_offline_normalizer: flags.useOfflineNormalizer,
+        use_ai_normalizer: flags.useAiNormalizer,
+        generate_high_ctr_metadata: flags.generateHighCtrMetadata,
+        require_review: flags.requireReview,
+        layout: { ...layout, hide_username: flags.hideUsername },
       });
       onJobsCreated(jobs);
       setUrlsText("");
@@ -148,27 +199,66 @@ export function ThreadsGeneratorPage({
               </div>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+            <div className="gen-check-group">
+              <label className="gen-check-row">
                 <input
                   type="checkbox"
-                  checked={hideUsername}
+                  checked={flags.hideUsername}
                   onChange={(e) => {
                     const checked = e.target.checked;
-                    setHideUsername(checked);
+                    setFlags((prev) => ({ ...prev, hideUsername: checked }));
                     setLayout((prev) => ({ ...prev, hide_username: checked }));
                   }}
                 />
-                Che tên tài khoản
+                <span>Che tên tài khoản</span>
               </label>
 
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+              <label className="gen-check-row">
                 <input
                   type="checkbox"
-                  checked={requireReview}
-                  onChange={(e) => setRequireReview(e.target.checked)}
+                  checked={flags.useOfflineNormalizer}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFlags((prev) => ({ ...prev, useOfflineNormalizer: checked }));
+                  }}
                 />
-                Duyệt và sửa từ viết tắt trước khi xuất
+                <span>Sửa từ viết tắt tự động (dùng từ điển offline)</span>
+              </label>
+
+              <label className="gen-check-row">
+                <input
+                  type="checkbox"
+                  checked={flags.useAiNormalizer}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFlags((prev) => ({ ...prev, useAiNormalizer: checked }));
+                  }}
+                />
+                <span>Sửa từ viết tắt bằng AI (dùng Gemini API)</span>
+              </label>
+
+              <label className="gen-check-row">
+                <input
+                  type="checkbox"
+                  checked={flags.generateHighCtrMetadata}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFlags((prev) => ({ ...prev, generateHighCtrMetadata: checked }));
+                  }}
+                />
+                <span>Tạo metadata High CTR</span>
+              </label>
+
+              <label className="gen-check-row">
+                <input
+                  type="checkbox"
+                  checked={flags.requireReview}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFlags((prev) => ({ ...prev, requireReview: checked }));
+                  }}
+                />
+                <span>Duyệt kịch bản</span>
               </label>
             </div>
 
@@ -190,7 +280,7 @@ export function ThreadsGeneratorPage({
         <StageCanvasEditor
           layout={layout}
           onChange={setLayout}
-          onReset={() => setLayout({ ...DEFAULT_LAYOUT, hide_username: hideUsername })}
+          onReset={() => setLayout({ ...DEFAULT_LAYOUT, hide_username: flags.hideUsername })}
         />
       </div>
 

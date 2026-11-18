@@ -17,7 +17,7 @@ def project_root() -> Path:
 class AppSettings:
     theme: str = "dark"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.8-flash"
     vieneu_endpoint: str = ""  # Optional local VieNeu HTTP server or empty for local SDK
     vieneu_clone_ref_audio: str = ""
     vieneu_clone_ref_text: str = ""
@@ -129,10 +129,14 @@ class AppSettings:
         presets_raw = raw.get("presets", [])
         presets = [PresetProfile.from_dict(p) for p in presets_raw] if presets_raw else _default_presets(sample_root)
 
+        loaded_model = str(raw.get("gemini_model") or "gemini-3.8-flash").strip()
+        if loaded_model in {"gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"}:
+            loaded_model = "gemini-3.8-flash"
+
         return cls(
             theme=raw.get("theme", "dark"),
             gemini_api_key=raw.get("gemini_api_key", ""),
-            gemini_model=raw.get("gemini_model", "gemini-2.5-flash"),
+            gemini_model=loaded_model,
             vieneu_endpoint=raw.get("vieneu_endpoint", ""),
             vieneu_clone_ref_audio=raw.get("vieneu_clone_ref_audio", ""),
             vieneu_clone_ref_text=raw.get("vieneu_clone_ref_text", ""),

@@ -1,8 +1,9 @@
 # Kiến Trúc Standalone Web Studio & Publisher Portal (Port 8081)
 
-Tài liệu này mô tả thiết kế kỹ thuật hoàn chỉnh cho **Threads Studio · Web Portal** — một server độc lập chạy tại cổng `8081`, tách biệt **100% khỏi `PyQt6` và `fluent_blue`**, phục vụ giao diện **React + TypeScript** gồm 2 trang:
-1. **Tạo Video Threads (Batch Generator):** Dán lô link Threads, kéo-thả bố cục `9:16`, duyệt từ viết tắt, xuất video `.mp4` kèm sidecar `.json` và hiển thị Grid thành phẩm.
-2. **Đăng Video Đa Kênh (Multi-Platform Publisher):** Upload video & thumbnail (hoặc lấy trực tiếp từ video vừa tạo), chọn kênh YouTube / TikTok, theo dõi hàng đợi real-time và mở nhanh link video sau khi đăng.
+Tài liệu này mô tả thiết kế kỹ thuật hoàn chỉnh cho **Threads Studio · Web Portal** — một server độc lập chạy tại cổng `8081`, tách biệt **100% khỏi `PyQt6` và `fluent_blue`**, phục vụ giao diện **React + TypeScript** gồm **3 trang khép kín**:
+1. **Tạo Video Threads (Batch Generator):** Dán lô link Threads, tùy chọn 5 công tắc xử lý độc lập (*Che tên*, *Từ điển offline*, *Gemini AI*, *Metadata High CTR*, *Duyệt kịch bản*), kéo-thả bố cục `9:16`, theo dõi tiến độ từng bước kèm điều khiển *Tạm dừng / Tiếp tục từ checkpoint / Thử lại bước lỗi / Hủy & Xóa*, xuất video `.mp4` kèm sidecar `.json` và hiển thị Grid thành phẩm.
+2. **Đăng Video Đa Kênh (Multi-Platform Publisher):** Upload video & thumbnail (hoặc lấy trực tiếp từ video vừa tạo), bấm nút **Generate (Gemini)** kèm prompt tùy chỉnh để tạo lại bộ *Title / Mô tả / Hashtags High CTR*, chọn kênh YouTube / TikTok, theo dõi hàng đợi real-time và mở nhanh link video sau khi đăng.
+3. **Tài Khoản & Profile (Accounts & Browser Profiles Manager):** Quản lý toàn diện kênh MXH & đa Browser Provider (`Camoufox` / `Donut Browser`), quét kênh đa luồng realtime, cấu hình Donut API và đăng nhập phiên Threads ngay trên Web (chi tiết chuyên sâu tại [WEB_ACCOUNTS_PAGE.md](file:///Users/tranhung/programing/mmo/social_media_poster/docs/WEB_ACCOUNTS_PAGE.md)).
 
 ---
 
@@ -11,33 +12,40 @@ Tài liệu này mô tả thiết kế kỹ thuật hoàn chỉnh cho **Threads 
 1. **Tách tiến trình & Không phụ thuộc Qt (`0% PyQt6 / fluent_blue`):**
    - Khởi chạy độc lập qua `python run_web_publisher.py` hoặc `python -m threadstudio.web`.
    - Không import `PyQt6` hay `fluent_blue` ở bất kỳ luồng nào:
-     - Vẽ thẻ bình luận Threads bằng **pure Pillow (`PIL`)** supersampling `2×` (`card_renderer_pil.py`), an toàn tuyệt đối trên mọi background worker thread (không gặp lỗi `QGuiApplication` / `abort` trên macOS/Linux headless).
-     - Điều phối 4 tầng tạo video bằng pure Python callbacks (`headless_pipeline.py`).
-   - Tái sử dụng tầng dịch vụ core/headless: `AppSettings`, `BrowserProvider` (`CamoufoxProvider`, `DonutProvider`), `ChannelStore`, `publish_to_channels()`, `threads_scraper`, `text_normalizer`, `TTSRouter`, `ffmpeg_compositor` và `uploaders/*`.
-2. **An toàn khi chạy song song hoặc chạy từ xa (Cloudflare Tunnel / VPS):**
-   - **Đồng bộ `channels.json`:** Tự kiểm tra `mtime` của `user_data/channels.json` ở mỗi request `/api/channels` để nhận ngay các kênh mới vừa quét.
-   - **Biến môi trường `BROWSER_HEADLESS`:** Cho phép chạy ẩn toàn bộ trình duyệt Camoufox / Donut trên server không màn hình hoặc khi điều khiển từ máy khác.
-   - **Xung đột Lock Profile Camoufox:** Một profile Camoufox (`browser_data/`) chỉ mở được trên 1 tiến trình tại một thời điểm; nếu bị khóa, lỗi được trả rõ về log của job.
-3. **Upload Stream, Lưu trữ Job bền vững & Tự phục hồi khi Retry:**
-   - Video (`<= 1 GB`) và Thumbnail (`<= 25 MB`) được stream theo chunk trực tiếp xuống `user_data/web_uploads/` và `user_data/web_thumbnails/`.
-   - Lịch sử job đăng bài được lưu vào `user_data/web_jobs.json` qua `PublishJob.to_storage_dict()` (giữ đầy đủ `video_path` & `thumbnail_path` trên đĩa nhưng ẩn đường dẫn nội bộ khỏi JSON trả ra trình duyệt).
-   - Khi bấm **Đăng lại kênh lỗi (`Retry`)** — kể cả sau khi khởi động lại server — hệ thống tự động đối chiếu lại `(source_type, source_id)` và `thumbnail_id` qua `UploadStore` để đảm bảo đường dẫn file luôn hợp lệ.
-4. **Sidecar JSON cho từng Video tạo ra:**
-   - Mỗi video sinh xong tạo cặp `<slug>.mp4` + `<slug>.json` trong `output/`.
-   - File `.json` lưu metadata (`title`, `description`, `keywords`, `source_url`, `publish_status: "pending" | "publishing" | "published"`, `published_links`).
-   - Giao diện Grid chỉ hiển thị **Video Preview `9:16` + Tiêu đề + Trạng thái** (ẩn hoàn toàn dữ liệu JSON thô), và tự động cập nhật sang `Đã đăng` kèm link khi đăng xong ở Page 2.
+     - Vẽ thẻ bình luận Threads bằng **pure Pillow (`PIL`)** supersampling `2×` (`card_renderer_pil.py`), an toàn tuyệt đối trên mọi background worker thread.
+     - Điều phối đa tầng tạo video bằng pure Python callbacks, Semaphores theo công đoạn và Checkpoint State Machine (`headless_pipeline.py`).
+   - Tái sử dụng tầng dịch vụ core/headless: `AppSettings`, `BrowserProvider` (`CamoufoxProvider`, `DonutProvider`), `ChannelStore`, `publish_to_channels()`, `threads_scraper`, `gemini_client`, `text_normalizer`, `metadata_generator`, `TTSRouter`, `ffmpeg_compositor` và `uploaders/*`.
+2. **Định danh Chính xác Bài Post Gốc (`Post gốc` luôn hiển thị đầu tiên):**
+   - **Tầng Scraper (`threads_scraper.py`):** Thu thập dữ liệu SSR `<script type="application/json">` ưu tiên trước các gói XHR/GraphQL bất đồng bộ; đối chiếu `shortcode` và `@username` của URL sau redirect; lần ngược lên phần tử đầu của `containing_thread` (`is_reply == False`) kể cả khi link gốc là link share của một bình luận con; tự động loại trừ các bài độc lập ở mục *"Related threads"* để không bị lẫn bài ngoài luồng.
+   - **Bất biến toàn cục (`ensure_root_first`):** Khóa cứng quy tắc các segment `is_root_post=True` luôn nằm ở vị trí `0` tại mọi điểm chuyển giao (sau khi cào, sau khi duyệt kịch bản, khi vẽ thẻ Pillow, khi ghép timeline TTS và khi render FFmpeg).
+3. **Kiến trúc AI Thống nhất (`gemini-3.8-flash` + Smart Failover) & High-CTR Metadata Engine:**
+   - **Unified Gemini Client (`ai/gemini_client.py`):** Tự động đọc `gemini_api_key` trực tiếp từ `user_data/settings.json` (live reload không cần khởi động lại server) hoặc biến môi trường `GEMINI_API_KEY` trong `.env`. Mặc định ưu tiên model **`gemini-3.8-flash`** (tự động nâng cấp các tên model cũ đã ngừng cấp như `gemini-2.5-flash`), kèm cơ chế chuyển tiếp tự động sang `gemini-3-flash-preview` / `gemini-3.1-flash-lite` khi cụm máy chủ chính bị quá tải (`HTTP 503` / timeout).
+   - **Phân tách Rõ Ràng Trạng Thái Thành Công & Cảnh Báo:** Bước AI chỉ hiển thị tích xanh (`status = "done"`) khi gọi AI thành công thật sự; nếu phải lùi về bản dự phòng (offline / heuristic), giao diện hiển thị biểu tượng cảnh báo màu vàng cam (`status = "warning"` `⚠`) kèm nguyên nhân cụ thể.
+   - **High-CTR Metadata (`ai/metadata_generator.py`):** Đọc kịch bản thực tế (Bài gốc + Top bình luận) để sinh `title` (`<= 95` ký tự, đánh trúng Curiosity Gap), `description` (có câu hỏi mở kéo tương tác bình luận) và `keywords` (kết hợp thẻ xu hướng & thẻ ngách). Dùng chung cho cả bước tự động trong Pipeline lẫn nút **Generate (Gemini)** trên trang Đăng Video Đa Kênh.
+4. **Chống Nghẽn QPS CapCut TTS & Phục hồi Đa Nhà Cung Cấp (`tts/router.py`):**
+   - **Global Rate-Limiter & Pacing:** Giới hạn số kết nối đồng thời tới `sami_text_to_speech` của CapCut trên toàn server kèm giãn nhịp khởi tạo giữa các request để tránh lỗi `err_code: 40200011 (ExceededQPSQuota)` khi chạy lô 30–50 video.
+   - **Exponential Backoff + Cross-Provider Fallback:** Khi chạm giới hạn QPS hoặc lỗi mạng tạm thời, tự động retry với thời gian chờ tăng dần kèm jitter; nếu CapCut vẫn từ chối, tự động chuyển đoạn đó sang giọng **Microsoft Edge Neural TTS** cùng giới tính (`vi-VN-NamMinhNeural` / `vi-VN-HoaiMyNeural`) thay vì gọi lặp vào endpoint đang khóa.
+   - **Error Sanitizer:** Chuẩn hóa mọi lỗi TTS thành câu tiếng Việt ngắn gọn, không tràn chuỗi JSON nội bộ ra thẻ giao diện.
+5. **Checkpoint Resume, Tạm Dừng, Thử Lại & Lưu Bền Hàng Đợi (`web_gen_jobs.json` + `web_jobs.json`):**
+   - **Lưu trữ bền vững cả 2 hàng đợi:** Lịch sử đăng bài lưu tại `user_data/web_jobs.json`, và hàng đợi tạo video lưu tại `user_data/web_gen_jobs.json`. Nếu khởi động lại server khi đang chạy dở lô lớn, các job đang chạy tự động chuyển sang trạng thái **`paused` (`Đã tạm dừng`)** giữ nguyên toàn bộ kết quả trung gian trên đĩa.
+   - **Stage-Aware Checkpoint Resume:** Khi bấm **Tiếp tục (`Resume`)** hoặc **Thử lại bước lỗi (`Retry`)**, hệ thống bỏ qua mọi bước đã hoàn tất (`✓` Cào bài, Từ điển offline, Gemini AI, Metadata High CTR), tái sử dụng ngay các file `audio/*.wav` hợp lệ đã đọc xong trên đĩa (`0ms`), và chỉ thực thi nối tiếp từ đúng công đoạn bị dừng/lỗi. Hỗ trợ thêm tùy chọn **Chạy lại từ đầu (`from_scratch=true`)** khi người dùng muốn làm mới hoàn toàn.
+   - **Ngắt an toàn tiến trình đang chạy (Cooperative Pause/Cancel + FFmpeg Subprocess Kill):** Bấm **Tạm dừng** hoặc **Hủy** sẽ dừng ngay vòng lặp đọc TTS và ngắt tức thì tiến trình con `ffmpeg` (`Popen.terminate()`), xóa file `.mp4` ghi dở để giải phóng CPU/GPU ngay lập tức.
+6. **Sidecar JSON cho từng Video tạo ra:**
+   - Mỗi video sinh xong tạo cặp `<slug>.mp4` + `<slug>.json` trong `output/` (cùng các file chẩn đoán nội bộ như `content.json`, `translation.json`, `ai-metadata.json`, `timeline.json`).
+   - File `<slug>.json` lưu metadata High CTR (`title`, `description`, `keywords`, `source_url`, `publish_status: "pending" | "publishing" | "published"`, `published_links`) và tự đồng bộ hai chiều khi người dùng bấm nút **Generate (Gemini)** ở Page 2 hoặc khi đăng bài hoàn tất.
 
 ---
 
-## 2. Biến Môi Trường & Cấu Hình (`.env`)
+## 2. Biến Môi Trường & Cấu Hình (`.env` & `user_data/settings.json`)
 
-Server tự động nạp file `.env` tại thư mục gốc dự án (xem mẫu `.env.example`, không ghi đè biến môi trường đã truyền trực tiếp từ shell):
+Server tự động nạp file `.env` tại thư mục gốc dự án và đồng bộ nóng với `user_data/settings.json`:
 
-| Biến môi trường | Giá trị nhận | Hành vi |
+| Biến / Cấu hình | Giá trị nhận | Hành vi |
 |---|---|---|
-| `BROWSER_HEADLESS` *(hoặc `HEADLESS`)* | `true`, `1`, `yes`, `on` | Chạy ẩn toàn bộ trình duyệt Camoufox / Donut khi đăng bài và cào Threads |
-| `BROWSER_HEADLESS` | `false`, `0`, `no`, `off` | Luôn mở cửa sổ trình duyệt hiển thị trực quan để theo dõi / gỡ lỗi |
-| *(Không đặt)* | — | Mặc định đăng bài `headless=False`, cào Threads `headless=True` |
+| `BROWSER_HEADLESS` *(hoặc `HEADLESS`)* | `true`, `1`, `yes`, `on` | Chạy ẩn toàn bộ trình duyệt Camoufox / Donut cho mọi tác vụ (`Start` profile, `Quét Kênh`, `Đăng bài`, `Cào Threads`) |
+| `BROWSER_HEADLESS` | `false`, `0`, `no`, `off` | Luôn mở cửa sổ trình duyệt hiển thị trực quan để đăng nhập / theo dõi / gỡ lỗi |
+| `GEMINI_API_KEY` *(hoặc `gemini_api_key` trong `settings.json`)* | Chuỗi khóa API Google AI Studio | Kích hoạt chuẩn hóa từ viết tắt bằng AI, OCR ảnh đính kèm và tạo Metadata High CTR |
+| `GEMINI_MODEL` *(hoặc `gemini_model` trong `settings.json`)* | Mặc định `gemini-3.8-flash` | Model chính xử lý ngôn ngữ & Vision OCR (kèm failover tự động khi quá tải `503`) |
 
 Các tham số dòng lệnh của `run_web_publisher.py`:
 - `--host` (mặc định `127.0.0.1`)
@@ -50,39 +58,54 @@ Các tham số dòng lệnh của `run_web_publisher.py`:
 
 ```text
 social_media_poster/
-├── .env.example                              # Mẫu cấu hình BROWSER_HEADLESS
+├── .env.example                              # Mẫu cấu hình BROWSER_HEADLESS & GEMINI_API_KEY
 ├── run_web_publisher.py                      # Entrypoint khởi chạy standalone server (8081)
 ├── docs/
 │   ├── ACCOUNTS_AND_PUBLISHING_ARCHITECTURE.md
-│   └── WEB_PUBLISHER_PORTAL.md               # Tài liệu kiến trúc Web Portal (file này)
-├── src/threadstudio/web/
-│   ├── __init__.py
-│   ├── __main__.py                           # Cho phép chạy `python -m threadstudio.web`
-│   ├── card_renderer_pil.py                  # Bộ vẽ thẻ Threads bằng pure Pillow (2x supersampling, 0% Qt)
-│   ├── headless_pipeline.py                  # Bộ điều phối 4 tầng tạo video thuần Python (0% QObject)
-│   ├── generation_manager.py                 # Quản lý job tạo video, duyệt kịch bản & sidecar .json
-│   ├── upload_store.py                       # Stream upload video/thumbnail, quét output/ & chặn path traversal
-│   ├── job_manager.py                        # Hàng đợi PublishJob, lưu web_jobs.json, Retry & SSE pub/sub
-│   └── server.py                             # aiohttp.web server, REST API, SSE & serve static React SPA
+│   ├── WEB_PUBLISHER_PORTAL.md               # Tài liệu kiến trúc Web Portal tổng thể (file này)
+│   └── WEB_ACCOUNTS_PAGE.md                  # Đặc tả chi tiết Page 3: Tài Khoản & Browser Profiles
+├── src/threadstudio/
+│   ├── ai/
+│   │   ├── gemini_client.py                  # Unified Gemini JSON client (gemini-3.8-flash + failover)
+│   │   ├── metadata_generator.py             # Bộ sinh Title, Mô tả & Hashtags High CTR đa ngữ cảnh
+│   │   └── text_normalizer.py                # Bộ bung từ viết tắt 2 lớp độc lập (Offline & Gemini AI)
+│   ├── tts/
+│   │   └── router.py                         # TTSRouter kèm Global QPS Limiter, WAV Cache & Edge Fallback
+│   ├── render/
+│   │   └── ffmpeg_compositor.py              # Ghép 1080x1920 MP4 hỗ trợ ngắt tiến trình con tức thì
+│   └── web/
+│       ├── __init__.py
+│       ├── __main__.py                       # Cho phép chạy `python -m threadstudio.web`
+│       ├── account_manager.py                # Quản lý Browser Profiles, Quét Kênh đa luồng & Donut/Threads config
+│       ├── card_renderer_pil.py              # Bộ vẽ thẻ Threads bằng pure Pillow (2x supersampling, root-first)
+│       ├── headless_pipeline.py              # Bộ điều phối đa tầng hỗ trợ Checkpoint Resume, Pause & Cancel
+│       ├── generation_manager.py             # Quản lý vòng đời job tạo video, lưu web_gen_jobs.json & sidecar .json
+│       ├── upload_store.py                   # Stream upload video/thumbnail, quét output/ & chặn path traversal
+│       ├── job_manager.py                    # Hàng đợi PublishJob, lưu web_jobs.json, Smart Retry & SSE pub/sub
+│       └── server.py                         # aiohttp.web server, REST API, SSE & serve static React SPA
 ├── tests/
-│   └── test_web_publisher.py                 # Bộ unit & API integration tests
+│   └── test_web_publisher.py                 # Bộ unit & API integration tests toàn diện
 └── web/                                      # Frontend Vite + React 19 + TypeScript
     ├── package.json
     ├── vite.config.ts                        # Dev proxy /api -> http://127.0.0.1:8081
     └── src/
         ├── types/api.ts                      # Kiểu dữ liệu TypeScript đồng bộ với Backend DTOs
         ├── api/client.ts                     # Fetch/XHR upload progress & API wrappers
-        ├── styles/app.css                    # Design tokens Dark/Light, bố cục 2 cột, 3:7 split, Stage 9:16
+        ├── styles/app.css                    # Design tokens Dark/Light, Stepper, Gemini Bar, Stage 9:16
         ├── components/
-        │   ├── ThreadsGeneratorPage.tsx      # Page 1: Dán lô link Threads + cấu hình + Sân khấu + Grid
+        │   ├── ThreadsGeneratorPage.tsx      # Page 1: Dán lô link + 5 công tắc xử lý + Sân khấu + Grid
         │   ├── StageCanvasEditor.tsx         # Sân khấu 9:16 kéo-thả Thẻ bình luận & Video phụ
         │   ├── GeneratedVideosGrid.tsx       # Grid preview video đã tạo (ẩn JSON, chuyển sang Đăng bài 1-click)
         │   ├── ScriptReviewModal.tsx         # Modal duyệt & sửa từ viết tắt trước khi xuất MP4
+        │   ├── GeminiIcon.tsx                # Biểu tượng sao 4 cánh Gemini gradient dùng chung
         │   ├── VideoPicker.tsx               # Page 2 - Bước 1: Kéo-thả upload video hoặc chọn từ output/
-        │   ├── ChannelSelector.tsx           # Page 2 - Bước 2: Lọc nền tảng & chọn nhiều kênh MXH
-        │   ├── MetadataForm.tsx              # Page 2 - Bước 3: Bố cục 3:7 (Thumbnail | Metadata), Presets, Dry-run
-        │   └── JobQueuePanel.tsx             # Cột phải dùng chung: Hàng đợi Tạo Video & Đăng Bài + Link kết quả
-        └── App.tsx                           # Topbar chuyển Page, kết nối SSE realtime & quản lý state
+        │   ├── ChannelSelector.tsx           # Page 2 - Bước 2: Lọc nền tảng & chọn nhiều kênh MXH (kèm Avatar)
+        │   ├── MetadataForm.tsx              # Page 2 - Bước 3: Preview 9:16, Nút Generate (Gemini) + Prompt, Thumbnail
+        │   ├── AccountsPage.tsx              # Page 3: Bảng Kênh MXH, Quản lý Browser Profiles & Live Scan Console
+        │   ├── AccountModals.tsx             # Các Modal native <dialog> cho Quét kênh, Tạo profile, Donut API...
+        │   ├── ChannelAvatar.tsx             # Avatar kênh tròn chống chặn Referer + fallback chữ cái đầu
+        │   └── JobQueuePanel.tsx             # Cột phải: Stepper trực quan, Tạm dừng/Tiếp tục/Thử lại/Xóa & Batch Bar
+        └── App.tsx                           # Topbar 3 Page, kết nối SSE realtime & quản lý state
 ```
 
 ---
@@ -91,81 +114,91 @@ social_media_poster/
 
 | Method & Path | Mô tả | Payload / Response chính |
 |---|---|---|
-| `GET /api/health` | Trạng thái server, providers & `browser_headless` | `{ ok, providers, supported_platforms, browser_headless }` |
-| `GET /api/channels` | Danh sách kênh từ `ChannelStore` (kèm cờ `quota_exhausted` 24h) | `{ channels: [..., { quota_exhausted, quota_exhausted_at }], supported_platforms }` |
+| `GET /api/health` | Trạng thái server, providers, `browser_headless` & `ai_configured` | `{ ok, providers, supported_platforms, browser_headless, ai_configured }` |
+| `GET /api/accounts/settings` | Cấu hình Browser Engine, Donut API & danh sách Scanners | `{ browser_provider, browser_headless, providers, donut_api_host, has_donut_api_key, scanners }` |
+| `PUT /api/accounts/settings` | Cập nhật `browser_provider`, `donut_api_host`, `donut_api_key` | `{ settings, profiles_snapshot }` |
+| `GET /api/profiles` | Liệt kê profiles của provider kèm map tên profile toàn cục | `{ provider_id, online, error, profiles, all_profile_names }` |
+| `POST /api/profiles` | Tạo profile Camoufox mới (hỗ trợ chuẩn hóa proxy thông minh) | `201 { profile }` |
+| `POST /api/profiles/{id}/start` | Bật profile (theo `BROWSER_HEADLESS` `.env`, hỗ trợ `open_url`) | `{ ok, profile, opened_url }` |
+| `POST /api/profiles/{id}/kill` | Tắt profile đang chạy | `{ ok, profile }` |
+| `DELETE /api/profiles/{id}` | Xóa profile Camoufox (`?delete_channels=1` xóa kèm kênh) | `{ ok, removed_channels }` |
+| `POST /api/profiles/threads-login` | Khởi tạo/mở profile `threads` tới trang đăng nhập Threads | `{ ok, profile, message }` |
+| `GET /api/channels` | Danh sách kênh từ `ChannelStore` (kèm cờ `quota_exhausted` 24h) | `{ channels, supported_platforms }` |
+| `POST /api/channels` | Thêm hoặc cập nhật kênh MXH thủ công | `201 { channel }` |
+| `DELETE /api/channels/{uid}` | Xóa 1 kênh khỏi `channels.json` | `{ ok: true }` |
+| `POST /api/channels/bulk-delete` | Xóa hàng loạt nhiều kênh theo `uids` | `{ ok: true, removed }` |
+| `POST /api/channels/{uid}/clear-quota` | Gỡ thủ công cờ giới hạn upload 24h của kênh | `{ ok: true, channel }` |
+| `POST /api/channels/scan` | Khởi chạy lô quét kênh đa luồng (`1–8` workers) | `202 { scan }` |
+| `GET /api/channels/scan` | Trạng thái lô quét kênh hiện tại / gần nhất | `{ scan }` |
 | `GET /api/outputs` | Liệt kê file `.mp4` có sẵn trong `output/` | `{ files: [StoredVideo] }` |
+| `GET /api/outputs/thumbnails` | Lấy ảnh Threads (Post gốc trước, sau đó các comment `enabled`) | `{ thumbnails: [StoredThumbnail] }` |
 | `POST /api/uploads` | Stream multipart upload video vào `user_data/web_uploads/` | `201 { upload_id, filename, size_bytes, video }` |
 | `GET /api/media/preview` | Stream video preview (hỗ trợ HTTP Range cho `<video>`) | `video/mp4` |
-| `POST /api/thumbnails` | Stream multipart upload ảnh bìa (`.png`, `.jpg`, `.webp`) | `201 { thumbnail: { thumbnail_id, filename, size_bytes, preview_url } }` |
+| `POST /api/thumbnails` | Stream multipart upload ảnh bìa (`.png`, `.jpg`, `.webp`) | `201 { thumbnail }` |
 | `GET /api/thumbnails/preview` | Xem ảnh thumbnail theo `thumbnail_id` | Image file |
-| `POST /api/generate` | Tạo lô job sinh video từ danh sách URL Threads + `layout` | `202 { jobs: [GenerationJob] }` |
-| `GET /api/generate/jobs` | Danh sách các job tạo video trong phiên | `{ jobs: [GenerationJob] }` |
-| `POST /api/generate/jobs/{id}/approve` | Gửi `segments` đã sửa lời đọc để chạy tiếp TTS + FFmpeg | `{ job: GenerationJob }` |
-| `POST /api/generate/jobs/{id}/cancel` | Dừng job tạo video đang chạy | `{ job: GenerationJob }` |
+| `POST /api/generate` | Tạo lô job sinh video kèm 5 cờ xử lý & `layout` | `202 { jobs: [GenerationJob] }` |
+| `GET /api/generate/jobs` | Danh sách các job tạo video (đồng bộ bền vững với `web_gen_jobs.json`) | `{ jobs: [GenerationJob] }` |
+| `GET /api/generate/jobs/{id}` | Chi tiết trạng thái, `steps` & `logs` của 1 job tạo video | `{ job: GenerationJob }` |
+| `POST /api/generate/jobs/{id}/approve` | Duyệt/sửa `segments` ở trạng thái chờ duyệt để xuất tiếp MP4 | `{ job: GenerationJob }` |
+| `POST /api/generate/jobs/{id}/pause` | Tạm dừng an toàn job đang chạy/chờ, bảo toàn các bước đã xong | `{ job: GenerationJob }` |
+| `POST /api/generate/jobs/{id}/resume` | Chạy nối tiếp từ checkpoint bị dừng/lỗi (`{"from_scratch": true}` để chạy mới từ đầu) | `{ job: GenerationJob }` |
+| `POST /api/generate/jobs/{id}/cancel` | Hủy job đang chạy/tạm dừng (ngắt tức thì cả tiến trình `ffmpeg`) | `{ job: GenerationJob }` |
+| `DELETE /api/generate/jobs/{id}` | Xóa thẻ job khỏi danh sách hàng đợi (giữ nguyên `.mp4` thành phẩm) | `{ ok: true, job_id }` |
+| `POST /api/generate/jobs/batch` | Thao tác hàng loạt (`retry_failed`, `pause_all`, `resume_paused`, `clear_finished`) | `{ ok: true, affected, jobs }` |
+| `POST /api/ai/generate-metadata` | Sinh/tạo lại `Title`, `Mô tả`, `Hashtags` High CTR theo kịch bản & prompt riêng | `{ metadata: GeneratedMetadataDTO }` |
 | `GET /api/generated-videos` | Quét các cặp `.mp4` + `.json` sidecar cho Video Grid | `{ videos: [GeneratedVideoItem] }` |
 | `GET /api/jobs` | Danh sách lịch sử & hàng đợi job đăng bài | `{ jobs: [PublishJob] }` |
-| `POST /api/publish` | Tạo job đăng bài bất đồng bộ (tự tách hashtags theo dấu `,`) | `202 { job: PublishJob }` |
-| `POST /api/jobs/{id}/retry` | Smart Retry kênh lỗi (mặc định bỏ qua kênh hết lượt; thêm `?include_quota=1` để ép thử lại) | `202 { job: PublishJob }` |
-| `GET /api/jobs/events` | Luồng SSE realtime (`snapshot`, `job_*`, `gen_job_*`, `generated_videos_updated`, `channels_updated`) | `text/event-stream` |
+| `POST /api/publish` | Tạo job đăng bài bất đồng bộ | `202 { job: PublishJob }` |
+| `POST /api/jobs/{id}/retry` | Smart Retry kênh lỗi (`?include_quota=1` để ép thử lại kênh hết lượt) | `202 { job: PublishJob }` |
+| `GET /api/jobs/events` | Luồng SSE realtime (`snapshot`, `job_*`, `gen_job_*`, `gen_jobs_snapshot`, `generated_videos_updated`, `channels_updated`, `profiles_updated`, `scan_updated`) | `text/event-stream` |
 | `GET /{tail:.*}` | Serve static build từ `web/dist/` (SPA fallback về `index.html`) | HTML / JS / CSS |
 
 ---
 
-## 5. Thiết kế UX/UI trên 2 Page
+## 5. Thiết kế UX/UI trên 3 Page
 
-### 5.1. Thanh điều hướng (Topbar) & Cột Phải cố định
-- **Topbar:** Chuyển nhanh giữa **`Tạo Video Threads`** (có badge đếm số video đang chờ đăng) và **`Đăng Video Đa Kênh`**, hiển thị đèn kết nối SSE (`Live Queue`) và nút đổi giao diện `Dark / Light`.
-- **Cột Phải (`JobQueuePanel` — luôn hiển thị ở cả 2 Page):**
-  - Theo dõi đồng thời **Job Tạo Video** (thanh tiến độ %, tên tầng *Đang cào → Chuẩn hóa → Tạo giọng → Ghép MP4*, nút **Duyệt & Sửa Từ Viết Tắt** khi tạm dừng ở `awaiting_review`, nút **Dừng**) và **Job Đăng Bài** (trạng thái từng kênh, log chi tiết, nút **Xem video ↗** + **Copy link** ngay khi hoàn tất).
-  - **Cơ chế Nhận diện & Cảnh báo Hết lượt Upload (`quota_exceeded`):**
-    - Tầng `publisher.py` → `job_manager.py` tự động phân loại lỗi giới hạn tải lên hằng ngày (cả tiếng Việt lẫn tiếng Anh, kể cả các job cũ nạp từ `web_jobs.json`) sang trạng thái riêng `status = "quota_exceeded"` (màu Cam cảnh báo, tách biệt khỏi lỗi kỹ thuật `status = "error"` màu Đỏ).
-    - **Trên dòng kênh:** Hiển thị pill màu cam **`⚠ Đã hết lượt upload`** kèm hướng dẫn xác minh kênh / đợi 24 giờ.
-    - **Trên Header thẻ Job:** Nếu toàn bộ kênh thất bại trong Job đều do hết lượt, badge tổng hiển thị thẳng **`Đã hết lượt upload`** (hoặc **`Xong một phần · Đã hết lượt upload`**).
-    - **Smart Retry:** Nếu có lỗi kỹ thuật (`error`), nút **`Đăng lại kênh lỗi`** chỉ chạy lại các kênh lỗi kỹ thuật (bỏ qua kênh đã hết lượt). Nếu chỉ có kênh hết lượt, hiển thị nút phụ **`Thử lại (đã hết lượt)`** (`?include_quota=1`) phòng khi người dùng vừa xác minh kênh xong.
-    - **Toast Realtime & Cooldown Kênh 24h:** SSE bắn Toast cảnh báo góc dưới phải ngay khi Job phát sinh `quota_exceeded`, đồng thời lưu dấu `quota_exhausted_at` vào `channels.json` và phát sự kiện `channels_updated` để gắn nhãn **`Đã hết lượt upload`** trên thẻ chọn kênh ở Bước 2 (nút *"Chọn tất cả hỗ trợ"* sẽ tự động bỏ qua kênh đang hết lượt, và tự xóa nhãn ngay khi kênh đăng thành công trở lại hoặc sau 24 giờ).
+### 5.1. Thanh điều hướng (Topbar) & Hàng Đợi Đa Năng (`JobQueuePanel`)
+- **Topbar:** Chuyển nhanh giữa **`Tạo Video Threads`** (có badge số video chờ đăng), **`Đăng Video Đa Kênh`** và **`Tài Khoản & Profile`**, đèn kết nối SSE (`Live Queue`) và nút đổi giao diện `Dark / Light`.
+- **Thanh thao tác Lô trên Header Hàng Đợi (`Batch Queue Actions`):**
+  - Khi chạy lô lớn (20–50 video), tự động hiển thị các nút nhanh theo ngữ cảnh: **`↻ Thử lại lỗi (N)`**, **`▶ Tiếp tục (N)`**, **`⏸ Tạm dừng lô (N)`** và **`🧹 Dọn đã xong (N)`**.
+- **Theo dõi từng bước & Điều khiển từng Item Tạo Video:**
+  - Hiển thị danh sách bước trực quan (`Cào bài & bình luận` → `Từ điển offline` → `Gemini AI` → `Duyệt kịch bản` → `Metadata High CTR` → `Giọng đọc AI (1/N... N/N)` → `Ghép MP4`) với biểu tượng phân biệt rõ `✓ Hoàn tất`, `⟳ Đang chạy`, `⚠ Cảnh báo dự phòng`, `⏱ Tạm dừng/Chờ`, `! Lỗi` và `⊖ Đã tắt`, kèm khung `Xem log` chi tiết.
+  - Đầy đủ nút điều khiển theo từng trạng thái:
+    - *Đang chạy / Đang chờ:* **`⏸ Tạm dừng`** · **`✕ Hủy`**
+    - *Đã tạm dừng (`paused`):* **`▶ Tiếp tục`** · **`✕ Hủy`** · **`🗑 Xóa`**
+    - *Bị lỗi (`failed`):* **`↻ Thử lại bước lỗi`** · **`⟲ Chạy lại mới`** · **`🗑 Xóa`**
+    - *Chờ duyệt (`awaiting_review`):* **`✎ Duyệt & Sửa`** · **`⏸ Tạm dừng`** · **`✕ Hủy`**
+    - *Đã hủy / Hoàn tất:* **`↻ Chạy lại`** *(khi đã hủy)* · **`🗑 Xóa khỏi hàng đợi`**
 
 ### 5.2. Page 1 — `Tạo Video Threads`
-- **Hàng trên chia 2 cột `50/50`:**
-  1. **Nhập Link Threads & Cấu hình:** Ô dán nhiều link (mỗi dòng 1 link), *Chế độ lấy bình luận*, *Số bình luận*, *Tốc độ đọc*, *Che tên tài khoản*, *Duyệt và sửa từ viết tắt trước khi xuất*, nút **Tạo Video Đa Luồng**.
-  2. **Sân Khấu `9:16` Kéo-Thả:** Kéo trực tiếp *Thẻ bình luận* và *Video phụ* trên khung `9:16`, chỉnh `X%`, `Y%`, `Cỡ%`, `Bo góc (px)`, `Nền thẻ (Trắng/Tối)`.
-- **Hàng dưới — `Video Đã Tạo` (Grid):**
-  - Bộ lọc `Tất cả` / `Đang chờ` / `Đã đăng`.
-  - Mỗi card chỉ hiển thị trình phát preview `9:16`, tiêu đề, dung lượng/thời lượng, badge trạng thái và nút **Đăng bài** (bấm vào tự chuyển sang Page 2 và điền sẵn video + tiêu đề + mô tả + hashtags từ sidecar JSON).
+- **Cột cấu hình & 5 Công tắc xử lý (lưu `localStorage`):**
+  1. `[ ] Che tên tài khoản` *(Mặc định: Tắt)*
+  2. `[x] Sửa từ viết tắt tự động (dùng từ điển offline)` *(Mặc định: Bật)*
+  3. `[x] Sửa từ viết tắt bằng AI (dùng Gemini API)` *(Mặc định: Bật)*
+  4. `[x] Tạo metadata High CTR` *(Mặc định: Bật)*
+  5. `[ ] Duyệt kịch bản` *(Mặc định: Tắt — đặt cuối danh sách để bấm 1 click chạy tự động ra thẳng MP4 + Metadata High CTR)*
+- **Sân Khấu `9:16` Kéo-Thả & Grid `Video Đã Tạo`:** Kéo-thả trực quan vị trí thẻ/video phụ; thành phẩm xuất hiện ngay trên Grid với metadata High CTR sẵn sàng chuyển sang Page 2 chỉ bằng 1 click.
 
 ### 5.3. Page 2 — `Đăng Video Đa Kênh`
-- **Bước 1:** Kéo-thả tải video từ máy (có thanh tiến độ %) hoặc chọn nhanh từ thư mục `output/`, kèm khung preview `9:16`.
-- **Bước 2:** Lọc theo nền tảng (`YouTube`, `TikTok`, ...), chọn 1 hoặc nhiều kênh cùng lúc.
-- **Bước 3 (`Nội dung & Cấu hình Đăng bài` — Bố cục 2 cột tỷ lệ `3:7`):**
-  - **Cột trái (`3fr`):** Khung kéo-thả/chọn **Ảnh bìa (Thumbnail)** tỷ lệ `9:16`, nút *Chọn ảnh*, *Lấy frame* (chụp trực tiếp khung hình đang xem từ video preview) và *Xóa*.
-  - **Cột phải (`7fr`):** *Tiêu đề*, *Mô tả*, *Hashtags / Từ khóa* (hỗ trợ gõ từng từ hoặc paste cả chuỗi cách nhau bằng dấu phẩy `,`), *Chế độ hiển thị* (`Public` / `Unlisted` / `Private`) và *Hẹn giờ đăng*.
-  - **Phần dưới:** Lưu/chọn nhanh **Metadata Presets**, công tắc **Dry-run (Chạy thử)** và nút **Đăng Video Lên Các Kênh Đã Chọn**.
+- **Tự động nạp Sidecar Metadata:** Chọn video từ `output/` (dù từ Grid Page 1 hay danh sách `VideoPicker`) đều tự động điền sẵn `Tiêu đề`, `Mô tả`, `Hashtags` High CTR và hàng ngang ảnh Thumbnail từ bài Threads (ảnh Post gốc ưu tiên đầu tiên).
+- **Nút `Generate` (kèm biểu tượng sao Gemini) bên phải nút `Lưu mẫu`:**
+  - Bấm vào xổ thanh nhập Prompt tùy chỉnh ngay dưới header Bước 3 (*để trống dùng công thức High CTR mặc định, hoặc nhập yêu cầu phong cách riêng rồi nhấn Enter / bấm Tạo High CTR*).
+  - Đọc lại toàn bộ kịch bản gốc của video (hoặc ngữ cảnh nháp của video upload lẻ) để sinh lại `Title`, `Mô tả`, `Hashtags` và tự động lưu cập nhật ngược vào file sidecar `<slug>.json`.
+
+### 5.4. Page 3 — `Tài Khoản & Profile` (Full-Width Workspace)
+- Bảng Kênh MXH đa nền tảng, Quét Kênh Đa Luồng (`1–8` workers) kèm Live Scan Console, và quản lý `Camoufox` / `Donut Browser` profiles.
 
 ---
 
 ## 6. Hướng dẫn Khởi chạy & Kiểm thử
 
-### Khởi chạy Server
 ```bash
-# Chạy bình thường (tự mở trình duyệt tại http://127.0.0.1:8081)
+# 1. Khởi chạy Web Portal (tự mở trình duyệt tại http://127.0.0.1:8081)
 .venv/bin/python run_web_publisher.py
 
-# Hoặc chạy ẩn toàn bộ trình duyệt tự động hóa và không mở tab máy chủ
-BROWSER_HEADLESS=true .venv/bin/python run_web_publisher.py --no-browser
-```
-
-### Build lại Frontend khi sửa giao diện React
-```bash
+# 2. Build lại Frontend khi sửa giao diện React
 cd web && npm run build
-```
 
-### Chạy bộ Kiểm thử Tự động
-```bash
+# 3. Chạy toàn bộ bộ kiểm thử tự động (Unit + API Integration)
 .venv/bin/python -m unittest discover -s tests -v
 ```
-Bộ test trong `tests/test_web_publisher.py` kiểm tra tự động:
-1. `test_upload_and_path_traversal_blocked`: Upload video & chặn tấn công path traversal.
-2. `test_pure_pillow_card_renderer_has_zero_qt_dependency`: Vẽ thẻ tiếng Việt đa luồng bằng Pillow và xác nhận `PyQt6` / `fluent_blue` không tồn tại trong `sys.modules`.
-3. `test_browser_headless_env_and_dotenv`: Kiểm tra `BROWSER_HEADLESS` từ biến môi trường và file `.env`.
-4. `test_full_upload_publish_and_retry_flow`: Luồng upload video + thumbnail, preview, publish partial, trả `video_link`, và khôi phục đường dẫn file khi bấm Retry sau khi khởi động lại server.
-5. `test_sidecar_json_and_generated_videos_grid_flow`: Sinh sidecar `.json`, hiển thị Grid ở trạng thái `pending` và tự động cập nhật sang `published` kèm `published_links` sau khi đăng.
-6. `test_quota_exceeded_classification_cooldown_and_smart_retry`: Phân loại thông báo giới hạn ngày (VI/EN) thành `quota_exceeded`, đánh dấu `quota_exhausted=True` trên `/api/channels`, kiểm chứng Smart Retry tự bỏ qua kênh hết lượt khi đi kèm lỗi kỹ thuật, và tự xóa cờ `quota_exhausted` khi kênh đăng thành công trở lại.

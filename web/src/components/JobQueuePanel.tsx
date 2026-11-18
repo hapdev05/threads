@@ -6,24 +6,38 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Circle,
   Clock,
   Copy,
   Edit3,
   ExternalLink,
   Film,
   Loader2,
+  MinusCircle,
+  Pause,
+  Play,
   RotateCcw,
   Send,
-  Square,
+  Trash2,
+  X,
 } from "lucide-react";
-import type { GenerationJob, PublishJob } from "../types/api";
+import type {
+  GenerationBatchAction,
+  GenerationJob,
+  GenerationStepStatus,
+  PublishJob,
+} from "../types/api";
 
 interface JobQueuePanelProps {
   jobs: PublishJob[];
   genJobs: GenerationJob[];
   onRetryJob: (jobId: string, includeQuota?: boolean) => void;
   onOpenReview: (job: GenerationJob) => void;
+  onPauseGenJob: (jobId: string) => void;
+  onResumeGenJob: (jobId: string, fromScratch?: boolean) => void;
   onCancelGenJob: (jobId: string) => void;
+  onDeleteGenJob: (jobId: string) => void;
+  onBatchGenJobs: (action: GenerationBatchAction) => void;
 }
 
 const JOB_STATUS_LABELS: Record<PublishJob["status"], string> = {
@@ -39,21 +53,48 @@ export function JobQueuePanel({
   genJobs,
   onRetryJob,
   onOpenReview,
+  onPauseGenJob,
+  onResumeGenJob,
   onCancelGenJob,
+  onDeleteGenJob,
+  onBatchGenJobs,
 }: JobQueuePanelProps) {
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [copiedLink, setCopiedLink] = useState<string>("");
 
-  const activeGenStages = new Set(["scraping", "normalizing", "synthesizing", "rendering"]);
+  const activeGenStages = new Set([
+    "scraping",
+    "normalizing",
+    "generating_metadata",
+    "synthesizing",
+    "rendering",
+  ]);
   const runningCount =
     jobs.filter((j) => j.status === "running").length +
     genJobs.filter((g) => activeGenStages.has(g.stage)).length;
   const queuedCount =
     jobs.filter((j) => j.status === "queued").length +
-    genJobs.filter((g) => g.stage === "queued" || g.stage === "awaiting_review").length;
+    genJobs.filter(
+      (g) => g.stage === "queued" || g.stage === "awaiting_review" || g.stage === "paused"
+    ).length;
   const doneCount =
-    jobs.filter((j) => j.status === "completed" || j.status === "partial" || j.status === "failed").length +
-    genJobs.filter((g) => g.stage === "completed" || g.stage === "failed" || g.stage === "cancelled").length;
+    jobs.filter(
+      (j) => j.status === "completed" || j.status === "partial" || j.status === "failed"
+    ).length +
+    genJobs.filter(
+      (g) => g.stage === "completed" || g.stage === "failed" || g.stage === "cancelled"
+    ).length;
+
+  const failedGenCount = genJobs.filter((g) => g.stage === "failed").length;
+  const pausedGenCount = genJobs.filter((g) => g.stage === "paused").length;
+  const pausableGenCount = genJobs.filter(
+    (g) => g.stage === "queued" || g.stage === "awaiting_review" || activeGenStages.has(g.stage)
+  ).length;
+  const finishedGenCount = genJobs.filter(
+    (g) => g.stage === "completed" || g.stage === "cancelled"
+  ).length;
+  const showBatchToolbar =
+    failedGenCount > 0 || pausedGenCount > 0 || pausableGenCount > 0 || finishedGenCount > 0;
 
   const totalCount = jobs.length + genJobs.length;
 
@@ -75,6 +116,7 @@ export function JobQueuePanel({
     if (status === "running" || activeGenStages.has(status)) {
       return <Loader2 size={13} className="spin" />;
     }
+    if (status === "paused") return <Pause size={13} />;
     if (status === "queued" || status === "awaiting_review") return <Clock size={13} />;
     if (status === "completed" || status === "success") return <CheckCircle2 size={13} />;
     if (status === "quota_exceeded") return <AlertTriangle size={13} />;
@@ -84,20 +126,78 @@ export function JobQueuePanel({
   const genBadgeClass = (stage: GenerationJob["stage"]) => {
     if (stage === "completed") return "status-completed";
     if (stage === "failed" || stage === "cancelled") return "status-failed";
+    if (stage === "paused") return "status-paused";
     if (stage === "queued" || stage === "awaiting_review") return "status-queued";
     return "status-running";
   };
 
+  const renderStepIcon = (status: GenerationStepStatus) => {
+    if (status === "running") return <Loader2 size={12} className="spin" />;
+    if (status === "done") return <CheckCircle2 size={12} />;
+    if (status === "warning") return <AlertTriangle size={12} />;
+    if (status === "waiting") return <Clock size={12} />;
+    if (status === "error") return <AlertCircle size={12} />;
+    if (status === "skipped") return <MinusCircle size={12} />;
+    return <Circle size={10} />;
+  };
+
   return (
     <aside className="card queue-sticky">
-      <div className="card-header" style={{ flexWrap: "wrap" }}>
-        <div className="card-title">Hàng Đợi & Trạng Thái ({totalCount})</div>
+      <div className="card-header" style={{ flexWrap: "wrap", marginBottom: showBatchToolbar ? 10 : 14 }}>
+        <div className="card-title">Hàng Đợi &amp; Trạng Thái ({totalCount})</div>
         <div className="queue-stats">
           <span className="stat-pill running">{runningCount} đang chạy</span>
           <span className="stat-pill queued">{queuedCount} đang chờ</span>
           <span className="stat-pill done">{doneCount} đã xong</span>
         </div>
       </div>
+
+      {showBatchToolbar && (
+        <div className="queue-batch-bar">
+          {failedGenCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              title="Tiếp tục toàn bộ các video bị lỗi ngay từ công đoạn bị gãy"
+              onClick={() => onBatchGenJobs("retry_failed")}
+            >
+              <RotateCcw size={12} />
+              Thử lại lỗi ({failedGenCount})
+            </button>
+          )}
+          {pausedGenCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => onBatchGenJobs("resume_paused")}
+            >
+              <Play size={12} />
+              Tiếp tục ({pausedGenCount})
+            </button>
+          )}
+          {pausableGenCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => onBatchGenJobs("pause_all")}
+            >
+              <Pause size={12} />
+              Tạm dừng lô ({pausableGenCount})
+            </button>
+          )}
+          {finishedGenCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              title="Xóa gọn các thẻ đã hoàn tất / đã hủy khỏi bảng hàng đợi (giữ nguyên video đã tạo)"
+              onClick={() => onBatchGenJobs("clear_finished")}
+            >
+              <Trash2 size={12} />
+              Dọn đã xong ({finishedGenCount})
+            </button>
+          )}
+        </div>
+      )}
 
       {totalCount === 0 ? (
         <div className="muted" style={{ padding: "24px 8px", textAlign: "center" }}>
@@ -109,8 +209,20 @@ export function JobQueuePanel({
           {genJobs.map((g) => {
             const isActive = g.stage === "queued" || activeGenStages.has(g.stage);
             const isReview = g.stage === "awaiting_review";
+            const isPaused = g.stage === "paused";
+            const isFailed = g.stage === "failed";
+            const isCancelled = g.stage === "cancelled";
+            const isCompleted = g.stage === "completed";
+            const logKey = `gen-${g.job_id}`;
+            const genLogs = g.logs ?? [];
+            const showGenLogs = expandedLogs[logKey] ?? false;
+            const steps = g.steps ?? [];
+
             return (
-              <div key={`gen-${g.job_id}`} className={`job-card ${isActive || isReview ? "active" : ""}`}>
+              <div
+                key={`gen-${g.job_id}`}
+                className={`job-card ${isActive || isReview ? "active" : ""} ${isPaused ? "paused" : ""}`}
+              >
                 <div className="job-top">
                   <div style={{ minWidth: 0 }}>
                     <div
@@ -138,38 +250,206 @@ export function JobQueuePanel({
                 </div>
 
                 <div>
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }} className="dim">
-                    <span>{g.status_detail}</span>
-                    <span>{Math.round(g.progress_pct)}%</span>
+                  <div
+                    style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 4 }}
+                    className="dim"
+                  >
+                    <span className="gen-status-summary" title={g.status_detail}>
+                      {g.status_detail}
+                    </span>
+                    <span style={{ flexShrink: 0 }}>{Math.round(g.progress_pct)}%</span>
                   </div>
                   <div className="progress-bar-wrap" style={{ marginTop: 0, height: 6 }}>
                     <div className="progress-bar-fill" style={{ width: `${g.progress_pct}%` }} />
                   </div>
                 </div>
 
-                {(isReview || isActive) && (
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                    {isReview && (
+                {steps.length > 0 && (
+                  <div className="gen-steps-list">
+                    {steps.map((st) => (
+                      <div key={st.key} className={`gen-step-row step-${st.status}`}>
+                        <span className="gen-step-left">
+                          <span className="gen-step-icon">{renderStepIcon(st.status)}</span>
+                          <span className="gen-step-label">{st.label}</span>
+                        </span>
+                        {st.detail && (
+                          <span className="gen-step-detail" title={st.detail}>
+                            {st.detail}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="gen-card-footer">
+                  <div>
+                    {genLogs.length > 0 && (
                       <button
                         type="button"
-                        className="btn btn-sm btn-primary"
-                        onClick={() => onOpenReview(g)}
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => toggleLogs(logKey)}
                       >
-                        <Edit3 size={12} />
-                        Duyệt & Sửa Từ Viết Tắt
-                      </button>
-                    )}
-                    {isActive && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => onCancelGenJob(g.job_id)}
-                      >
-                        <Square size={11} />
-                        Dừng
+                        {showGenLogs ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        {showGenLogs ? "Ẩn log" : `Xem log (${genLogs.length})`}
                       </button>
                     )}
                   </div>
+
+                  <div className="gen-card-actions">
+                    {isReview && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => onOpenReview(g)}
+                        >
+                          <Edit3 size={12} />
+                          Duyệt &amp; Sửa
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onPauseGenJob(g.job_id)}
+                        >
+                          <Pause size={12} />
+                          Tạm dừng
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          onClick={() => onCancelGenJob(g.job_id)}
+                        >
+                          <X size={12} />
+                          Hủy
+                        </button>
+                      </>
+                    )}
+
+                    {isActive && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="Tạm dừng an toàn và bảo toàn các bước đã xong"
+                          onClick={() => onPauseGenJob(g.job_id)}
+                        >
+                          <Pause size={12} />
+                          Tạm dừng
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          title="Hủy tác vụ này"
+                          onClick={() => onCancelGenJob(g.job_id)}
+                        >
+                          <X size={12} />
+                          Hủy
+                        </button>
+                      </>
+                    )}
+
+                    {isPaused && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          title="Chạy nối tiếp ngay từ công đoạn đang tạm dừng"
+                          onClick={() => onResumeGenJob(g.job_id, false)}
+                        >
+                          <Play size={12} />
+                          Tiếp tục
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onCancelGenJob(g.job_id)}
+                        >
+                          <X size={12} />
+                          Hủy
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          title="Xóa khỏi hàng đợi"
+                          aria-label="Xóa khỏi hàng đợi"
+                          onClick={() => onDeleteGenJob(g.job_id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </>
+                    )}
+
+                    {isFailed && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          title="Giữ nguyên các bước đã xong (✓) và chạy tiếp ngay từ bước bị lỗi"
+                          onClick={() => onResumeGenJob(g.job_id, false)}
+                        >
+                          <RotateCcw size={12} />
+                          Thử lại bước lỗi
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="Chạy lại mới toàn bộ từ khâu cào bài"
+                          onClick={() => onResumeGenJob(g.job_id, true)}
+                        >
+                          Chạy lại mới
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          title="Xóa khỏi hàng đợi"
+                          aria-label="Xóa khỏi hàng đợi"
+                          onClick={() => onDeleteGenJob(g.job_id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </>
+                    )}
+
+                    {isCancelled && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title="Tiếp tục chạy lại từ checkpoint đã lưu"
+                          onClick={() => onResumeGenJob(g.job_id, false)}
+                        >
+                          <RotateCcw size={12} />
+                          Chạy lại
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          title="Xóa khỏi hàng đợi"
+                          aria-label="Xóa khỏi hàng đợi"
+                          onClick={() => onDeleteGenJob(g.job_id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </>
+                    )}
+
+                    {isCompleted && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        title="Xóa thẻ khỏi hàng đợi (giữ nguyên video thành phẩm)"
+                        onClick={() => onDeleteGenJob(g.job_id)}
+                      >
+                        <Trash2 size={12} />
+                        Xóa
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {showGenLogs && genLogs.length > 0 && (
+                  <div className="log-box">{genLogs.join("\n")}</div>
                 )}
               </div>
             );

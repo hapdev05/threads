@@ -1,9 +1,15 @@
-import { useRef, useState } from "react";
-import { BookmarkPlus, Camera, ImagePlus, Rocket, Sparkles, Trash2 } from "lucide-react";
-import { uploadThumbnail } from "../api/client";
-import type { MetadataPreset, StoredThumbnail } from "../types/api";
+import { useState } from "react";
+import { BookmarkPlus, Check, Film, ImageOff, Loader2, Rocket, Sparkles } from "lucide-react";
+import { generateAiMetadata } from "../api/client";
+import type { MetadataPreset, StoredThumbnail, StoredVideo } from "../types/api";
+import { GeminiIcon } from "./GeminiIcon";
 
 interface MetadataFormProps {
+  selectedVideo: StoredVideo | null;
+  selectedPlatforms?: string[];
+  videoPreviewUrl: string;
+  availableThumbnails: StoredThumbnail[];
+  loadingThumbnails: boolean;
   title: string;
   description: string;
   keywords: string[];
@@ -11,7 +17,6 @@ interface MetadataFormProps {
   publishAt: string;
   dryRun: boolean;
   thumbnail: StoredThumbnail | null;
-  hasVideo: boolean;
   canSubmit: boolean;
   submitting: boolean;
   presets: MetadataPreset[];
@@ -27,7 +32,18 @@ interface MetadataFormProps {
   onSubmit: () => void;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function MetadataForm({
+  selectedVideo,
+  selectedPlatforms,
+  videoPreviewUrl,
+  availableThumbnails,
+  loadingThumbnails,
   title,
   description,
   keywords,
@@ -35,7 +51,6 @@ export function MetadataForm({
   publishAt,
   dryRun,
   thumbnail,
-  hasVideo,
   canSubmit,
   submitting,
   presets,
@@ -53,44 +68,40 @@ export function MetadataForm({
   const [tagDraft, setTagDraft] = useState("");
   const [presetName, setPresetName] = useState("");
   const [showPresetSave, setShowPresetSave] = useState(false);
-  const [uploadingThumb, setUploadingThumb] = useState(false);
-  const [thumbError, setThumbError] = useState("");
-  const thumbInputRef = useRef<HTMLInputElement | null>(null);
 
-  const handleThumbFile = async (blob: Blob, filename: string) => {
-    setThumbError("");
-    setUploadingThumb(true);
+  const [showAiBar, setShowAiBar] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [generatingAi, setGeneratingAi] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [aiSuccessNote, setAiSuccessNote] = useState("");
+
+  const handleGenerateAi = async () => {
+    setAiError("");
+    setAiSuccessNote("");
+    setGeneratingAi(true);
     try {
-      const stored = await uploadThumbnail(blob, filename);
-      onChangeThumbnail(stored);
+      const meta = await generateAiMetadata({
+        source_type: selectedVideo?.source_type || "",
+        source_id: selectedVideo?.source_id || "",
+        video_filename: selectedVideo?.filename || "",
+        title,
+        description,
+        keywords,
+        prompt: aiPrompt,
+        platforms: selectedPlatforms && selectedPlatforms.length > 0 ? selectedPlatforms : undefined,
+      });
+      onChangeTitle(meta.title);
+      onChangeDescription(meta.description);
+      if (meta.keywords.length > 0) {
+        onChangeKeywords(meta.keywords);
+      }
+      setAiSuccessNote(`Đã tạo bộ Metadata High CTR (${meta.keywords.length} hashtag).`);
+      setTimeout(() => setAiSuccessNote(""), 4500);
     } catch (err) {
-      setThumbError(err instanceof Error ? err.message : "Upload thumbnail thất bại.");
+      setAiError(err instanceof Error ? err.message : "Không thể tạo Metadata bằng Gemini.");
     } finally {
-      setUploadingThumb(false);
+      setGeneratingAi(false);
     }
-  };
-
-  const handleCaptureFrame = () => {
-    const videoEl = document.getElementById("studio-video-preview") as HTMLVideoElement | null;
-    if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
-      setThumbError("Video chưa sẵn sàng để chụp frame (hãy bấm Play/Load video trước).");
-      return;
-    }
-    const canvas = document.createElement("canvas");
-    canvas.width = videoEl.videoWidth;
-    canvas.height = videoEl.videoHeight;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-    canvas.toBlob(
-      (blob) => {
-        if (blob) {
-          void handleThumbFile(blob, `frame_${Math.round(videoEl.currentTime || 0)}s.png`);
-        }
-      },
-      "image/png",
-      0.95
-    );
   };
 
   const commitTag = (rawInput?: string) => {
@@ -141,10 +152,25 @@ export function MetadataForm({
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => setShowPresetSave((s) => !s)}
+            onClick={() => {
+              setShowPresetSave((s) => !s);
+              setShowAiBar(false);
+            }}
           >
             <BookmarkPlus size={13} />
             Lưu mẫu
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm btn-gemini ${showAiBar ? "active" : ""}`}
+            onClick={() => {
+              setShowAiBar((s) => !s);
+              setShowPresetSave(false);
+              setAiError("");
+            }}
+          >
+            <GeminiIcon size={14} />
+            Generate
           </button>
         </div>
       </div>
@@ -183,89 +209,81 @@ export function MetadataForm({
         </div>
       )}
 
-      <div className="form-grid">
-        <div className="meta-split">
-          {/* Cột 1 (30%): Thumbnail */}
-          <div className="thumb-col">
-            <label className="field-label">
-              <span>Ảnh bìa (Thumbnail)</span>
-            </label>
+      {showAiBar && (
+        <div className="ai-prompt-bar">
+          <div className="ai-prompt-row">
             <input
-              ref={thumbInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-              style={{ display: "none" }}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handleThumbFile(f, f.name);
-                e.target.value = "";
+              className="input"
+              placeholder="Nhập định hướng riêng (vd: Giật tít tò mò kiểu drama công sở, giọng hài GenZ...) hoặc để trống dùng chuẩn High CTR"
+              value={aiPrompt}
+              disabled={generatingAi}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !generatingAi) {
+                  e.preventDefault();
+                  void handleGenerateAi();
+                }
               }}
             />
-            <div
-              className={`thumb-drop-card ${thumbnail ? "has-image" : ""}`}
-              onClick={() => thumbInputRef.current?.click()}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const f = e.dataTransfer.files?.[0];
-                if (f) void handleThumbFile(f, f.name);
-              }}
-              title="Bấm hoặc kéo thả ảnh thumbnail vào đây"
+            <button
+              type="button"
+              className="btn btn-gemini-solid"
+              disabled={generatingAi}
+              onClick={() => void handleGenerateAi()}
             >
-              {thumbnail ? (
-                <img src={thumbnail.preview_url} alt="Thumbnail preview" />
+              {generatingAi ? (
+                <Loader2 size={14} className="spin" />
               ) : (
-                <>
-                  <ImagePlus size={26} />
-                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    {uploadingThumb ? "Đang tải..." : "Chọn / Kéo ảnh bìa"}
-                  </span>
-                  <span className="dim">PNG, JPG, WebP</span>
-                </>
+                <GeminiIcon size={14} />
+              )}
+              {generatingAi ? "Đang tạo..." : "Tạo High CTR"}
+            </button>
+          </div>
+          {aiError && <div className="ai-prompt-msg error">{aiError}</div>}
+          {!aiError && aiSuccessNote && (
+            <div className="ai-prompt-msg success">{aiSuccessNote}</div>
+          )}
+        </div>
+      )}
+
+      <div className="form-grid">
+        <div className="meta-split">
+          {/* Cột 1 (Vị trí mũi tên vàng): Video Preview 9:16 */}
+          <div className="meta-preview-col">
+            <label className="field-label">
+              <span>Xem trước Video (9:16)</span>
+            </label>
+            <div className="step3-video-preview">
+              {videoPreviewUrl ? (
+                <video
+                  key={videoPreviewUrl}
+                  id="studio-video-preview"
+                  src={videoPreviewUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                />
+              ) : (
+                <div className="step3-video-empty">
+                  <Film size={28} style={{ opacity: 0.55 }} />
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>Chưa chọn video</div>
+                  <div className="dim">Chọn video ở Bước 1 để xem trước tại đây</div>
+                </div>
               )}
             </div>
-
-            <div className="thumb-actions">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={uploadingThumb}
-                onClick={() => thumbInputRef.current?.click()}
-              >
-                <ImagePlus size={13} />
-                {thumbnail ? "Đổi ảnh" : "Chọn ảnh"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={!hasVideo || uploadingThumb}
-                onClick={handleCaptureFrame}
-                title="Cắt khung hình hiện tại từ video preview ở Bước 1"
-              >
-                <Camera size={13} />
-                Lấy frame
-              </button>
-              {thumbnail && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onChangeThumbnail(null)}
-                  title="Xóa thumbnail"
-                >
-                  <Trash2 size={13} />
-                </button>
-              )}
-            </div>
-
-            {thumbnail && (
-              <div className="dim">
-                {thumbnail.filename} · {Math.round(thumbnail.size_bytes / 1024)} KB
+            {selectedVideo && (
+              <div className="meta-preview-caption">
+                <span className="meta-preview-name" title={selectedVideo.filename}>
+                  {selectedVideo.filename}
+                </span>
+                <span className="dim" style={{ flexShrink: 0 }}>
+                  {formatBytes(selectedVideo.size_bytes)}
+                </span>
               </div>
             )}
-            {thumbError && <div className="alert-error">{thumbError}</div>}
           </div>
 
-          {/* Cột 2 (70%): Tiêu đề, Mô tả, Hashtag, Visibility & Hẹn giờ */}
+          {/* Cột 2: Tiêu đề, Mô tả, Hashtag, Visibility, Hẹn giờ & Hàng Thumbnail */}
           <div className="form-grid">
             <div>
               <label className="field-label">
@@ -358,6 +376,93 @@ export function MetadataForm({
                   onChange={(e) => onChangePublishAt(e.target.value)}
                 />
               </div>
+            </div>
+
+            {/* Vị trí mũi tên đỏ: Danh sách 1 hàng ngang Thumbnail cào từ Threads */}
+            <div className="thumb-strip-block">
+              <div className="field-label">
+                <span>
+                  Ảnh bìa Thumbnail
+                  {availableThumbnails.length > 0 ? ` (${availableThumbnails.length} ảnh)` : ""}
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  {thumbnail ? (
+                    <>
+                      <span
+                        className="thumb-active-label"
+                        title={thumbnail.label || thumbnail.filename}
+                      >
+                        Đang chọn: {thumbnail.label || thumbnail.filename}
+                      </span>
+                      <button
+                        type="button"
+                        className="thumb-clear-link"
+                        onClick={() => onChangeThumbnail(null)}
+                      >
+                        Bỏ chọn
+                      </button>
+                    </>
+                  ) : (
+                    <span className="dim">
+                      {availableThumbnails.length > 0 ? "Chưa chọn ảnh bìa" : "Mặc định từ video"}
+                    </span>
+                  )}
+                </span>
+              </div>
+
+              {loadingThumbnails ? (
+                <div className="thumb-empty-strip">
+                  <Loader2 size={15} className="spin" />
+                  <span>Đang tải ảnh từ bài Threads...</span>
+                </div>
+              ) : availableThumbnails.length > 0 ? (
+                <div
+                  className="thumb-row"
+                  role="radiogroup"
+                  aria-label="Danh sách ảnh bìa từ bài Threads"
+                >
+                  {availableThumbnails.map((item) => {
+                    const isSelected = thumbnail?.thumbnail_id === item.thumbnail_id;
+                    const isPost = item.source_kind === "post";
+                    return (
+                      <button
+                        key={item.thumbnail_id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        title={item.label ? `${item.label} · ${item.filename}` : item.filename}
+                        className={`thumb-row-card ${isSelected ? "selected" : ""}`}
+                        onClick={() => onChangeThumbnail(item)}
+                      >
+                        <img
+                          src={item.preview_url}
+                          alt={item.label || item.filename}
+                          loading="lazy"
+                        />
+                        <span className={`thumb-kind-badge ${isPost ? "post" : "comment"}`}>
+                          {isPost ? "Post" : "Cmt"}
+                        </span>
+                        {isSelected && (
+                          <span className="thumb-selected-check" aria-hidden="true">
+                            <Check size={11} strokeWidth={3} />
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="thumb-empty-strip">
+                  <ImageOff size={15} style={{ flexShrink: 0, opacity: 0.7 }} />
+                  <span>
+                    {!selectedVideo
+                      ? "Chọn video ở Bước 1 để hiển thị danh sách ảnh bìa từ bài Threads (nếu có)."
+                      : selectedVideo.source_type === "upload"
+                        ? "Video tải từ máy sẽ dùng khung hình mặc định của nền tảng."
+                        : "Bài Threads này không có ảnh đính kèm — sẽ dùng khung hình mặc định của video."}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </div>

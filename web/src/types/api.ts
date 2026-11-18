@@ -15,6 +15,7 @@ export interface SocialChannel {
   supported: boolean;
   quota_exhausted?: boolean;
   quota_exhausted_at?: string;
+  extra?: Record<string, unknown>;
 }
 
 export interface StoredVideo {
@@ -31,6 +32,9 @@ export interface StoredThumbnail {
   filename: string;
   size_bytes: number;
   preview_url: string;
+  source_kind?: "post" | "comment";
+  author?: string;
+  label?: string;
 }
 
 export type ChannelJobStatus = "queued" | "running" | "success" | "quota_exceeded" | "error";
@@ -128,11 +132,35 @@ export type GenerationStage =
   | "scraping"
   | "normalizing"
   | "awaiting_review"
+  | "generating_metadata"
   | "synthesizing"
   | "rendering"
+  | "paused"
   | "completed"
   | "failed"
   | "cancelled";
+
+export type GenerationBatchAction =
+  | "retry_failed"
+  | "pause_all"
+  | "resume_paused"
+  | "clear_finished";
+
+export type GenerationStepStatus =
+  | "pending"
+  | "waiting"
+  | "running"
+  | "done"
+  | "warning"
+  | "skipped"
+  | "error";
+
+export interface GenerationStepDTO {
+  key: string;
+  label: string;
+  status: GenerationStepStatus;
+  detail: string;
+}
 
 export interface GenerationJob {
   job_id: string;
@@ -145,12 +173,20 @@ export interface GenerationJob {
   status_detail: string;
   error_message: string;
   require_review: boolean;
+  use_offline_normalizer?: boolean;
+  use_ai_normalizer?: boolean;
+  generate_high_ctr_metadata?: boolean;
   comment_mode: CommentMode;
   max_comments: number;
   voice_speed: number;
   total_duration_sec: number;
   video_rel_path: string;
   preview_url: string;
+  generated_title?: string;
+  generated_description?: string;
+  generated_keywords?: string[];
+  steps?: GenerationStepDTO[];
+  logs?: string[];
   segments: SegmentItemDTO[];
 }
 
@@ -160,8 +196,30 @@ export interface GeneratePayload {
   max_comments: number;
   voice_speed: number;
   hide_username: boolean;
+  use_offline_normalizer: boolean;
+  use_ai_normalizer: boolean;
+  generate_high_ctr_metadata: boolean;
   require_review: boolean;
   layout: LayoutConfig;
+}
+
+export interface GenerateMetadataPayload {
+  source_type?: "upload" | "output" | "";
+  source_id?: string;
+  video_filename?: string;
+  title?: string;
+  description?: string;
+  keywords?: string[];
+  prompt?: string;
+  platforms?: string[];
+}
+
+export interface GeneratedMetadataDTO {
+  title: string;
+  description: string;
+  keywords: string[];
+  used_ai: boolean;
+  model: string;
 }
 
 export interface GeneratedVideoItem {
@@ -178,4 +236,89 @@ export interface GeneratedVideoItem {
   published_links: string[];
   created_at: string;
   preview_url: string;
+}
+
+export interface BrowserProviderInfo {
+  id: string;
+  name: string;
+  supports_profile_crud: boolean;
+}
+
+export interface AccountSettingsDTO {
+  browser_provider: string;
+  browser_headless: boolean;
+  providers: BrowserProviderInfo[];
+  donut_api_host: string;
+  has_donut_api_key: boolean;
+  donut_api_key_masked: string;
+  scanners: string[];
+  platform_labels: Record<string, string>;
+}
+
+export interface BrowserProfileDTO {
+  id: string;
+  name: string;
+  provider_id: string;
+  is_running: boolean;
+  proxy_label: string;
+  has_proxy: boolean;
+  last_launch: number | null;
+  os_name: string;
+  is_threads_profile?: boolean;
+}
+
+export interface ProfileNameRef {
+  id: string;
+  name: string;
+  provider_id: string;
+  is_running: boolean;
+}
+
+export interface ProfilesSnapshotDTO {
+  provider_id: string;
+  provider_name: string;
+  supports_profile_crud: boolean;
+  online: boolean;
+  error: string;
+  running_count: number;
+  profiles: BrowserProfileDTO[];
+  all_profile_names: Record<string, ProfileNameRef>;
+}
+
+export interface ScanStateDTO {
+  scanning: boolean;
+  provider_id: string;
+  platforms: string[];
+  total_profiles: number;
+  completed_profiles: number;
+  progress_pct: number;
+  found_count: number;
+  status_text: string;
+  logs: string[];
+  errors: string[];
+  started_at: string;
+  finished_at: string;
+}
+
+export interface ManualChannelPayload {
+  platform: string;
+  provider_id: string;
+  profile_id: string;
+  account_id: string;
+  display_name: string;
+  handle: string;
+}
+
+export interface CreateProfilePayload {
+  name: string;
+  proxy: string;
+  os_name: "macos" | "windows" | "linux";
+  provider_id?: string;
+}
+
+export interface StartScanPayload {
+  provider_id?: string;
+  profile_ids?: string[];
+  platforms: string[];
+  concurrency: number;
 }

@@ -10,7 +10,7 @@ import shutil
 import threading
 import time
 from typing import Any, Callable, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 import uuid
 
 from playwright.sync_api import BrowserContext
@@ -21,21 +21,73 @@ from .browser_provider import BrowserProfile, resolve_browser_headless
 T = TypeVar("T")
 
 
-def parse_proxy_url(proxy_str: str) -> dict[str, str] | None:
-    """Parse 'http://user:pass@host:port' or 'host:port' into Playwright proxy dict."""
+def normalize_proxy_string(proxy_str: str) -> str:
+    """Normalize 'http://user:pass@host:port', 'host:port', or 'host:port:user:pass' into a URL."""
     raw = (proxy_str or "").strip()
     if not raw or raw.lower() == "direct":
-        return None
-    if "://" not in raw:
+        return ""
+
+    if "@" not in raw:
+        if "://" in raw:
+            scheme, rest = raw.split("://", 1)
+            scheme = scheme.strip().lower() or "http"
+        else:
+            scheme, rest = "http", raw
+        parts = rest.split(":", 3)
+        if len(parts) == 4 and parts[1].strip().isdigit():
+            host, port_s, user, pw = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+            if host and user:
+                raw = f"{scheme}://{quote(user, safe='')}:{quote(pw, safe='')}@{host}:{port_s}"
+        elif "://" not in raw:
+            raw = f"http://{raw}"
+    elif "://" not in raw:
         raw = f"http://{raw}"
-    parsed = urlparse(raw)
-    if not parsed.hostname or not parsed.port:
-        raise ValueError(f"Proxy không hợp lệ: '{proxy_str}'. Định dạng đúng: http://user:pass@host:port")
+
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            f"Proxy không hợp lệ: '{proxy_str}'. Định dạng đúng: http://user:pass@host:port hoặc host:port:user:pass"
+        ) from exc
+
+    if not parsed.hostname or not port:
+        raise ValueError(
+            f"Proxy không hợp lệ: '{proxy_str}'. Định dạng đúng: http://user:pass@host:port hoặc host:port:user:pass"
+        )
+    return raw
+
+
+def mask_proxy_label(proxy_str: str) -> str:
+    """Return a safe display label for a proxy URL with password masked."""
+    raw = (proxy_str or "").strip()
+    if not raw or raw.lower() == "direct":
+        return "Direct"
+    try:
+        norm = normalize_proxy_string(raw)
+        parsed = urlparse(norm)
+        if parsed.hostname and parsed.port:
+            if parsed.username and parsed.password:
+                return f"{parsed.scheme}://{unquote(parsed.username)}:••••@{parsed.hostname}:{parsed.port}"
+            if parsed.username:
+                return f"{parsed.scheme}://{unquote(parsed.username)}@{parsed.hostname}:{parsed.port}"
+            return f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+    except Exception:
+        pass
+    return raw
+
+
+def parse_proxy_url(proxy_str: str) -> dict[str, str] | None:
+    """Parse 'http://user:pass@host:port', 'host:port', or 'host:port:user:pass' into Playwright proxy dict."""
+    norm = normalize_proxy_string(proxy_str)
+    if not norm:
+        return None
+    parsed = urlparse(norm)
     cfg: dict[str, str] = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
     if parsed.username:
-        cfg["username"] = parsed.username
+        cfg["username"] = unquote(parsed.username)
     if parsed.password:
-        cfg["password"] = parsed.password
+        cfg["password"] = unquote(parsed.password)
     return cfg
 
 
@@ -203,7 +255,7 @@ class CamoufoxProvider:
                     name=str(raw.get("name") or pid),
                     provider_id=self.provider_id,
                     is_running=pid in running_ids,
-                    proxy_label=proxy_str if proxy_str else "Direct",
+                    proxy_label=mask_proxy_label(proxy_str),
                     last_launch=raw.get("last_launch"),
                     os_name=str(raw.get("os") or "macos"),
                     raw=raw,
@@ -222,15 +274,15 @@ class CamoufoxProvider:
         clean_name = name.strip()
         if not clean_name:
             raise ValueError("Tên profile không được để trống.")
-        if proxy.strip():
-            parse_proxy_url(proxy)  # Validate upfront
+        norm_proxy = normalize_proxy_string(proxy) if proxy.strip() else ""
+        norm_os = os_name if os_name in ("macos", "windows", "linux") else "macos"
 
         pid = str(uuid.uuid4())
         meta = {
             "id": pid,
             "name": clean_name,
-            "proxy": proxy.strip(),
-            "os": os_name or "macos",
+            "proxy": norm_proxy,
+            "os": norm_os,
             "created_at": int(time.time()),
             "last_launch": None,
         }
@@ -241,9 +293,9 @@ class CamoufoxProvider:
             name=clean_name,
             provider_id=self.provider_id,
             is_running=False,
-            proxy_label=proxy.strip() or "Direct",
+            proxy_label=mask_proxy_label(norm_proxy),
             last_launch=None,
-            os_name=os_name or "macos",
+            os_name=norm_os,
             raw=meta,
         )
 
