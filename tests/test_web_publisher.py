@@ -390,6 +390,116 @@ class TestWebPublisherAPI(AioHTTPTestCase):
         self.assertEqual(videos_after[0]["publish_status"], "published")
         self.assertIn("https://youtu.be/dQw4w9WgXcQ", videos_after[0]["published_links"])
 
+    async def test_quota_exceeded_classification_cooldown_and_smart_retry(self) -> None:
+        from threadstudio.services.publisher import classify_publish_error
+
+        code_vi, detail_vi = classify_publish_error("Đã đạt giới hạn tải video lên hằng ngày — Đợi 24 giờ")
+        self.assertEqual(code_vi, "quota_exceeded")
+        self.assertIn("Đã hết lượt upload", detail_vi)
+
+        code_en, _ = classify_publish_error("Daily upload limit reached")
+        self.assertEqual(code_en, "quota_exceeded")
+
+        # Prepare a dummy output video
+        vdir = self.output_dir / "quota-demo"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 512)
+
+        attempt = {"n": 0}
+
+        def quota_publish(channels, request, *, max_workers=2, on_log=None):
+            attempt["n"] += 1
+            out = []
+            for ch in channels:
+                if ch.platform == "youtube" and attempt["n"] == 1:
+                    out.append(
+                        PublishChannelResult(
+                            channel=ch,
+                            ok=False,
+                            detail="Đã đạt giới hạn tải video lên hằng ngày",
+                        )
+                    )
+                elif ch.platform == "tiktok" and attempt["n"] == 1:
+                    out.append(
+                        PublishChannelResult(
+                            channel=ch,
+                            ok=False,
+                            detail="Temporary network timeout",
+                        )
+                    )
+                else:
+                    out.append(PublishChannelResult(channel=ch, ok=True, detail="Thành công (PRIVATE)"))
+            return out
+
+        self.job_manager._publish_fn = quota_publish
+
+        resp = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "quota-demo/clip.mp4",
+                "channel_uids": [self.yt_ch.uid, self.tt_ch.uid],
+                "title": "Quota Test",
+                "visibility": "PRIVATE",
+                "dry_run": False,
+            },
+        )
+        self.assertEqual(resp.status, 202)
+        job_id = (await resp.json())["job"]["id"]
+
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r = await self.client.get(f"/api/jobs/{job_id}")
+            job_data = (await r.json())["job"]
+            if job_data["status"] == "failed":
+                break
+
+        ch_states = {c["platform"]: c for c in job_data["channels"]}
+        self.assertEqual(ch_states["youtube"]["status"], "quota_exceeded")
+        self.assertEqual(ch_states["youtube"]["error_code"], "quota_exceeded")
+        self.assertEqual(ch_states["tiktok"]["status"], "error")
+
+        # ChannelStore marks YouTube as quota_exhausted=True, TikTok=False
+        ch_resp = await self.client.get("/api/channels")
+        ch_by_plat = {c["platform"]: c for c in (await ch_resp.json())["channels"]}
+        self.assertTrue(ch_by_plat["youtube"]["quota_exhausted"])
+        self.assertFalse(ch_by_plat["tiktok"]["quota_exhausted"])
+
+        # Default Smart Retry skips quota_exceeded YouTube and only retries technical-error TikTok
+        retry_resp = await self.client.post(f"/api/jobs/{job_id}/retry")
+        self.assertEqual(retry_resp.status, 202)
+        retry_job = (await retry_resp.json())["job"]
+        self.assertEqual([c["uid"] for c in retry_job["channels"]], [self.tt_ch.uid])
+
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r = await self.client.get(f"/api/jobs/{retry_job['id']}")
+            if (await r.json())["job"]["status"] == "completed":
+                break
+
+        # Explicit retry with ?include_quota=1 retries quota_exceeded channel and clears cooldown on success
+        quota_only_resp = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "quota-demo/clip.mp4",
+                "channel_uids": [self.yt_ch.uid],
+                "title": "Quota Clear Test",
+                "visibility": "PRIVATE",
+                "dry_run": False,
+            },
+        )
+        qjob_id = (await quota_only_resp.json())["job"]["id"]
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            r = await self.client.get(f"/api/jobs/{qjob_id}")
+            if (await r.json())["job"]["status"] == "completed":
+                break
+
+        ch_resp2 = await self.client.get("/api/channels")
+        ch_by_plat2 = {c["platform"]: c for c in (await ch_resp2.json())["channels"]}
+        self.assertFalse(ch_by_plat2["youtube"]["quota_exhausted"])
+
 
 if __name__ == "__main__":
     unittest.main()

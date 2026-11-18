@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Clapperboard, Film, Moon, Send, Sun } from "lucide-react";
+import { AlertTriangle, Clapperboard, Film, Moon, Send, Sun, X } from "lucide-react";
 import {
   approveGenerateJob,
   cancelGenerateJob,
@@ -70,6 +70,17 @@ export function App() {
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  const [quotaToasts, setQuotaToasts] = useState<{ id: string; message: string }[]>([]);
+
+  const pushQuotaToast = useCallback((id: string, message: string) => {
+    setQuotaToasts((prev) => {
+      if (prev.some((t) => t.id === id)) return prev;
+      return [...prev, { id, message }];
+    });
+    setTimeout(() => {
+      setQuotaToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 8000);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -139,7 +150,26 @@ export function App() {
 
     es.addEventListener("job_updated", (evt) => {
       const job = JSON.parse((evt as MessageEvent).data) as PublishJob;
-      setJobs((prev) => prev.map((j) => (j.id === job.id ? job : j)));
+      setJobs((prev) => {
+        const old = prev.find((j) => j.id === job.id);
+        const wasDone =
+          old && (old.status === "completed" || old.status === "partial" || old.status === "failed");
+        const isDone =
+          job.status === "completed" || job.status === "partial" || job.status === "failed";
+        if (!wasDone && isDone) {
+          const quotaHit = job.channels.filter((c) => c.status === "quota_exceeded");
+          if (quotaHit.length > 0) {
+            const names = quotaHit.map((c) => `${c.display_name} (${c.platform_label})`).join(", ");
+            pushQuotaToast(`${job.id}-quota`, `Đã hết lượt upload: ${names}`);
+          }
+        }
+        return prev.map((j) => (j.id === job.id ? job : j));
+      });
+    });
+
+    es.addEventListener("channels_updated", (evt) => {
+      const data = JSON.parse((evt as MessageEvent).data) as { channels?: SocialChannel[] };
+      if (data.channels) setChannels(data.channels);
     });
 
     es.addEventListener("job_log", (evt) => {
@@ -227,10 +257,10 @@ export function App() {
     }
   };
 
-  const handleRetry = async (jobId: string) => {
+  const handleRetry = async (jobId: string, includeQuota = false) => {
     setSubmitError("");
     try {
-      const newJob = await retryPublishJob(jobId);
+      const newJob = await retryPublishJob(jobId, includeQuota);
       setJobs((prev) => [newJob, ...prev.filter((j) => j.id !== newJob.id)]);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : "Không thể đăng lại.");
@@ -388,11 +418,30 @@ export function App() {
         <JobQueuePanel
           jobs={jobs}
           genJobs={genJobs}
-          onRetryJob={(id) => void handleRetry(id)}
+          onRetryJob={(id, includeQuota) => void handleRetry(id, includeQuota)}
           onOpenReview={(g) => setReviewingJob(g)}
           onCancelGenJob={(id) => void handleCancelGenJob(id)}
         />
       </main>
+
+      {quotaToasts.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {quotaToasts.map((t) => (
+            <div key={t.id} className="toast-warning">
+              <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+              <span style={{ flex: 1 }}>{t.message}</span>
+              <button
+                type="button"
+                className="toast-close"
+                aria-label="Đóng thông báo"
+                onClick={() => setQuotaToasts((prev) => prev.filter((item) => item.id !== t.id))}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {reviewingJob && (
         <ScriptReviewModal

@@ -38,12 +38,35 @@ class PublishRequest:
     dry_run: bool = False
 
 
+_QUOTA_EXCEEDED_MARKERS = (
+    "giới hạn tải video lên hằng ngày",
+    "đã hết lượt upload",
+    "daily upload limit",
+    "upload limit reached",
+    "too many uploads",
+    "vượt quá giới hạn đăng",
+)
+
+
+def classify_publish_error(raw_error: str) -> tuple[str, str]:
+    """Classify raw uploader error into (error_code, user_facing_detail)."""
+    cleaned = (raw_error or "").strip()
+    lower = cleaned.lower()
+    if any(marker in lower for marker in _QUOTA_EXCEEDED_MARKERS):
+        return (
+            "quota_exceeded",
+            "Đã hết lượt upload trong ngày — cần xác minh kênh hoặc đợi 24 giờ.",
+        )
+    return ("error", cleaned or "Lỗi không xác định.")
+
+
 @dataclass
 class PublishChannelResult:
     channel: SocialChannel
     ok: bool
     detail: str
     video_link: str = ""
+    error_code: str = ""
 
 
 def _build_profile_batches(channels: list[SocialChannel]) -> list[tuple[SocialChannel | None, SocialChannel | None]]:
@@ -147,7 +170,15 @@ def publish_to_channels(
                             )
                         )
                     else:
-                        out.append(PublishChannelResult(channel=yt_ch, ok=False, detail=str(r.get("error", "Lỗi"))))
+                        err_code, err_detail = classify_publish_error(str(r.get("error", "Lỗi")))
+                        out.append(
+                            PublishChannelResult(
+                                channel=yt_ch,
+                                ok=False,
+                                detail=err_detail,
+                                error_code=err_code,
+                            )
+                        )
 
                 if tt_ch:
                     r = raw_res.get("tiktok", {})
@@ -162,7 +193,15 @@ def publish_to_channels(
                             )
                         )
                     else:
-                        out.append(PublishChannelResult(channel=tt_ch, ok=False, detail=str(r.get("error", "Lỗi"))))
+                        err_code, err_detail = classify_publish_error(str(r.get("error", "Lỗi")))
+                        out.append(
+                            PublishChannelResult(
+                                channel=tt_ch,
+                                ok=False,
+                                detail=err_detail,
+                                error_code=err_code,
+                            )
+                        )
             return out
 
         try:

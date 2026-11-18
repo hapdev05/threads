@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -20,7 +21,7 @@ import type { GenerationJob, PublishJob } from "../types/api";
 interface JobQueuePanelProps {
   jobs: PublishJob[];
   genJobs: GenerationJob[];
-  onRetryJob: (jobId: string) => void;
+  onRetryJob: (jobId: string, includeQuota?: boolean) => void;
   onOpenReview: (job: GenerationJob) => void;
   onCancelGenJob: (jobId: string) => void;
 }
@@ -76,6 +77,7 @@ export function JobQueuePanel({
     }
     if (status === "queued" || status === "awaiting_review") return <Clock size={13} />;
     if (status === "completed" || status === "success") return <CheckCircle2 size={13} />;
+    if (status === "quota_exceeded") return <AlertTriangle size={13} />;
     return <AlertCircle size={13} />;
   };
 
@@ -176,8 +178,19 @@ export function JobQueuePanel({
           {/* Publish Jobs */}
           {jobs.map((job) => {
             const isRunningOrQueued = job.status === "running" || job.status === "queued";
-            const hasErrors = job.channels.some((c) => c.status === "error");
+            const techErrors = job.channels.filter((c) => c.status === "error");
+            const quotaChannels = job.channels.filter((c) => c.status === "quota_exceeded");
+            const allFailedAreQuota =
+              !isRunningOrQueued && techErrors.length === 0 && quotaChannels.length > 0;
             const showLogs = expandedLogs[job.id] ?? isRunningOrQueued;
+
+            const topBadgeClass = allFailedAreQuota ? "status-quota" : `status-${job.status}`;
+            const topBadgeIcon = allFailedAreQuota ? "quota_exceeded" : job.status;
+            const topBadgeText = allFailedAreQuota
+              ? job.status === "partial"
+                ? "Xong một phần · Đã hết lượt upload"
+                : "Đã hết lượt upload"
+              : JOB_STATUS_LABELS[job.status];
 
             return (
               <div key={job.id} className={`job-card ${isRunningOrQueued ? "active" : ""}`}>
@@ -202,9 +215,9 @@ export function JobQueuePanel({
                       {job.dry_run ? " · DRY-RUN" : ""} · {job.created_at}
                     </div>
                   </div>
-                  <span className={`status-badge status-${job.status}`}>
-                    {renderStatusIcon(job.status)}
-                    {JOB_STATUS_LABELS[job.status]}
+                  <span className={`status-badge ${topBadgeClass}`}>
+                    {renderStatusIcon(topBadgeIcon)}
+                    {topBadgeText}
                   </span>
                 </div>
 
@@ -241,9 +254,16 @@ export function JobQueuePanel({
                             </button>
                           </>
                         )}
-                        <span className={`status-badge status-${ch.status}`}>
-                          {renderStatusIcon(ch.status)}
-                        </span>
+                        {ch.status === "quota_exceeded" ? (
+                          <span className="status-badge status-quota">
+                            <AlertTriangle size={13} />
+                            Đã hết lượt upload
+                          </span>
+                        ) : (
+                          <span className={`status-badge status-${ch.status}`}>
+                            {renderStatusIcon(ch.status)}
+                          </span>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -259,14 +279,26 @@ export function JobQueuePanel({
                     {showLogs ? "Ẩn log" : `Xem log (${job.logs.length})`}
                   </button>
 
-                  {!isRunningOrQueued && hasErrors && (
+                  {!isRunningOrQueued && techErrors.length > 0 && (
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => onRetryJob(job.id)}
+                      onClick={() => onRetryJob(job.id, false)}
                     >
                       <RotateCcw size={12} />
                       Đăng lại kênh lỗi
+                    </button>
+                  )}
+
+                  {!isRunningOrQueued && techErrors.length === 0 && quotaChannels.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      title="Chỉ bấm sau khi đã xác minh kênh hoặc qua 24 giờ"
+                      onClick={() => onRetryJob(job.id, true)}
+                    >
+                      <RotateCcw size={12} />
+                      Thử lại (đã hết lượt)
                     </button>
                   )}
                 </div>

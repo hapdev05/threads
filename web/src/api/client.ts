@@ -97,8 +97,9 @@ export async function submitPublishJob(payload: PublishPayload): Promise<Publish
   return data.job;
 }
 
-export async function retryPublishJob(jobId: string): Promise<PublishJob> {
-  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+export async function retryPublishJob(jobId: string, includeQuota = false): Promise<PublishJob> {
+  const qs = includeQuota ? "?include_quota=1" : "";
+  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry${qs}`, {
     method: "POST",
   });
   const data = await parseJson<{ job: PublishJob }>(res);

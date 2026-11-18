@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timedelta
 import json
 import logging
 from pathlib import Path
@@ -20,7 +21,7 @@ from ..services.browser_provider import (
     resolve_browser_headless,
 )
 from ..services.camoufox_provider import CamoufoxProvider
-from ..services.channel_store import PLATFORM_LABELS, ChannelStore, SocialChannel
+from ..services.channel_store import PLATFORM_LABELS, ChannelStore, SocialChannel, now_iso
 from ..services.donut_provider import DonutProvider
 from .generation_manager import GenerationManager
 from .job_manager import JobManager
@@ -29,6 +30,21 @@ from .upload_store import UploadStore
 logger = logging.getLogger("threadstudio.web")
 
 SUPPORTED_PLATFORMS = {"youtube", "tiktok"}
+
+
+def _is_channel_quota_exhausted(ch: SocialChannel) -> tuple[bool, str]:
+    """Return (is_exhausted_within_24h, exhausted_at_iso)."""
+    ts = str((ch.extra or {}).get("quota_exhausted_at") or "").strip()
+    if not ts:
+        return False, ""
+    try:
+        dt = datetime.fromisoformat(ts)
+        now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+        if now - dt < timedelta(hours=24):
+            return True, ts
+    except Exception:
+        pass
+    return False, ""
 
 
 class _LiveChannelStore:
@@ -56,6 +72,32 @@ class _LiveChannelStore:
     def resolve_uids(self, uids: list[str]) -> list[SocialChannel]:
         channels = {c.uid: c for c in self.list_channels()}
         return [channels[u] for u in uids if u in channels]
+
+    def sync_quota_state(self, quota_uids: list[str], success_uids: list[str]) -> bool:
+        """Persist or clear 24h quota_exhausted_at timestamps on affected channels."""
+        if not quota_uids and not success_uids:
+            return False
+        with self._lock:
+            mtime = self._read_mtime()
+            if mtime != self._last_mtime:
+                self._store.load()
+            by_uid = {c.uid: c for c in self._store.list_channels()}
+            changed = False
+            stamp = now_iso()
+            for uid in quota_uids:
+                ch = by_uid.get(uid)
+                if ch is not None:
+                    ch.extra["quota_exhausted_at"] = stamp
+                    changed = True
+            for uid in success_uids:
+                ch = by_uid.get(uid)
+                if ch is not None and "quota_exhausted_at" in ch.extra:
+                    ch.extra.pop("quota_exhausted_at", None)
+                    changed = True
+            if changed:
+                self._store.save()
+                self._last_mtime = self._read_mtime()
+            return changed
 
 
 def _ensure_providers(settings: AppSettings) -> None:
@@ -98,13 +140,31 @@ def create_app(
     jobs = job_manager or JobManager()
     gen_mgr = generation_manager or GenerationManager(cfg, emit_event=jobs.emit_event)
 
+    def _build_channels_payload() -> list[dict]:
+        ch_list = live_channels.list_channels()
+        out = []
+        for ch in ch_list:
+            d = ch.to_dict()
+            d["platform_label"] = PLATFORM_LABELS.get(ch.platform, ch.platform.capitalize())
+            d["supported"] = ch.platform in SUPPORTED_PLATFORMS
+            exhausted, exhausted_at = _is_channel_quota_exhausted(ch)
+            d["quota_exhausted"] = exhausted
+            d["quota_exhausted_at"] = exhausted_at
+            out.append(d)
+        return out
+
     def _sync_sidecar_on_publish_finish(job_dict: dict) -> None:
+        channels = job_dict.get("channels") or []
+        quota_uids = [str(c.get("uid")) for c in channels if c.get("status") == "quota_exceeded" and c.get("uid")]
+        success_uids = [str(c.get("uid")) for c in channels if c.get("status") == "success" and c.get("uid")]
+        if live_channels.sync_quota_state(quota_uids, success_uids):
+            jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+
         if job_dict.get("source_type") != "output":
             return
         source_id = str(job_dict.get("source_id") or "")
         if not source_id:
             return
-        channels = job_dict.get("channels") or []
         links = [str(c.get("video_link")) for c in channels if c.get("video_link")]
         any_ok = any(c.get("status") == "success" for c in channels)
         gen_mgr.update_sidecar_publish_status(
@@ -149,16 +209,9 @@ def create_app(
         )
 
     async def handle_channels(_request: web.Request) -> web.Response:
-        ch_list = live_channels.list_channels()
-        payload = []
-        for ch in ch_list:
-            d = ch.to_dict()
-            d["platform_label"] = PLATFORM_LABELS.get(ch.platform, ch.platform.capitalize())
-            d["supported"] = ch.platform in SUPPORTED_PLATFORMS
-            payload.append(d)
         return web.json_response(
             {
-                "channels": payload,
+                "channels": _build_channels_payload(),
                 "supported_platforms": sorted(SUPPORTED_PLATFORMS),
             }
         )
@@ -356,11 +409,13 @@ def create_app(
 
     async def handle_retry_job(request: web.Request) -> web.Response:
         job_id = request.match_info["job_id"]
+        include_quota = request.query.get("include_quota", "") in ("1", "true", "yes")
         try:
             new_job = jobs.retry_failed_channels(
                 job_id,
                 live_channels.resolve_uids,
                 resolve_paths=_resolve_retry_paths,
+                include_quota_exceeded=include_quota,
             )
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)

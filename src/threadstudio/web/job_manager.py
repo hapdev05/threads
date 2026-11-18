@@ -13,7 +13,12 @@ import uuid
 
 from ..core.config import project_root
 from ..services.channel_store import SocialChannel
-from ..services.publisher import PublishChannelResult, PublishRequest, publish_to_channels
+from ..services.publisher import (
+    PublishChannelResult,
+    PublishRequest,
+    classify_publish_error,
+    publish_to_channels,
+)
 
 
 def _now_iso() -> str:
@@ -29,9 +34,10 @@ class JobChannelState:
     handle: str
     profile_id: str
     provider_id: str
-    status: str = "queued"  # queued | running | success | error
+    status: str = "queued"  # queued | running | success | quota_exceeded | error
     detail: str = "Đang chờ xử lý..."
     video_link: str = ""
+    error_code: str = ""
 
     @classmethod
     def from_channel(cls, ch: SocialChannel) -> JobChannelState:
@@ -47,6 +53,15 @@ class JobChannelState:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> JobChannelState:
+        raw_status = str(raw.get("status", "queued"))
+        raw_detail = str(raw.get("detail", ""))
+        raw_code = str(raw.get("error_code", ""))
+        if raw_status == "error" and not raw_code:
+            detected_code, normalized_detail = classify_publish_error(raw_detail)
+            if detected_code == "quota_exceeded":
+                raw_status = "quota_exceeded"
+                raw_code = "quota_exceeded"
+                raw_detail = normalized_detail
         return cls(
             uid=str(raw.get("uid", "")),
             platform=str(raw.get("platform", "")),
@@ -55,9 +70,10 @@ class JobChannelState:
             handle=str(raw.get("handle", "")),
             profile_id=str(raw.get("profile_id", "")),
             provider_id=str(raw.get("provider_id", "camoufox")),
-            status=str(raw.get("status", "queued")),
-            detail=str(raw.get("detail", "")),
+            status=raw_status,
+            detail=raw_detail,
             video_link=str(raw.get("video_link", "")),
+            error_code=raw_code,
         )
 
 
@@ -299,12 +315,19 @@ class JobManager:
         job_id: str,
         resolve_channels: Callable[[list[str]], list[SocialChannel]],
         resolve_paths: Callable[[PublishJob], tuple[str, str | None]] | None = None,
+        *,
+        include_quota_exceeded: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             orig = self._jobs.get(job_id)
             if orig is None:
                 raise KeyError("Không tìm thấy job.")
-            failed_uids = [c.uid for c in orig.channels if c.status == "error"]
+            tech_failed_uids = [c.uid for c in orig.channels if c.status == "error"]
+            quota_uids = [c.uid for c in orig.channels if c.status == "quota_exceeded"]
+            if include_quota_exceeded or not tech_failed_uids:
+                failed_uids = tech_failed_uids + quota_uids if include_quota_exceeded else quota_uids
+            else:
+                failed_uids = tech_failed_uids
             if not failed_uids:
                 raise ValueError("Job này không có kênh nào bị lỗi để đăng lại.")
             snap = self._channels_snapshot.get(job_id, {})
@@ -398,10 +421,16 @@ class JobManager:
                         ch_state.status = "success"
                         ch_state.detail = res.detail
                         ch_state.video_link = res.video_link
+                        ch_state.error_code = ""
                         ok_count += 1
                     else:
-                        ch_state.status = "error"
-                        ch_state.detail = res.detail
+                        code = res.error_code
+                        detail = res.detail
+                        if not code:
+                            code, detail = classify_publish_error(detail)
+                        ch_state.error_code = code
+                        ch_state.detail = detail
+                        ch_state.status = "quota_exceeded" if code == "quota_exceeded" else "error"
                         err_count += 1
 
                 if ok_count > 0 and err_count == 0:

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { CheckSquare, RefreshCw, Square } from "lucide-react";
+import { AlertTriangle, CheckSquare, RefreshCw, Square } from "lucide-react";
 import type { SocialChannel } from "../types/api";
 
 interface ChannelSelectorProps {
@@ -33,9 +33,13 @@ export function ChannelSelector({
   }, [channels, platformFilter]);
 
   const selectableFiltered = filtered.filter((c) => c.supported);
+  const autoSelectableFiltered = useMemo(() => {
+    const fresh = selectableFiltered.filter((c) => !c.quota_exhausted);
+    return fresh.length > 0 ? fresh : selectableFiltered;
+  }, [selectableFiltered]);
   const allFilteredSelected =
-    selectableFiltered.length > 0 &&
-    selectableFiltered.every((c) => selectedUids.includes(c.uid));
+    autoSelectableFiltered.length > 0 &&
+    autoSelectableFiltered.every((c) => selectedUids.includes(c.uid));
 
   const toggleOne = (uid: string) => {
     if (selectedUids.includes(uid)) {
@@ -50,7 +54,8 @@ export function ChannelSelector({
     if (allFilteredSelected) {
       onChange(selectedUids.filter((id) => !visibleUids.includes(id)));
     } else {
-      const merged = new Set([...selectedUids, ...visibleUids]);
+      const targetUids = autoSelectableFiltered.map((c) => c.uid);
+      const merged = new Set([...selectedUids, ...targetUids]);
       onChange(Array.from(merged));
     }
   };
@@ -131,10 +136,16 @@ export function ChannelSelector({
                   {isSelected ? <CheckSquare size={17} /> : <Square size={17} />}
                 </div>
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 3 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 3, flexWrap: "wrap" }}>
                     <span className={`platform-tag ${platformClass(ch.platform)}`}>
                       {ch.platform_label}
                     </span>
+                    {ch.quota_exhausted && (
+                      <span className="quota-pill" title="Kênh này đã đạt giới hạn tải lên trong 24h gần nhất">
+                        <AlertTriangle size={11} />
+                        Đã hết lượt upload
+                      </span>
+                    )}
                     {!ch.supported && <span className="dim">Chưa hỗ trợ</span>}
                   </div>
                   <div

@@ -79,6 +79,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -188,7 +189,7 @@ def _select_dropdown_by_testid(page: Page, trigger_selector: str, test_id: Optio
 
 
 def _fill_contenteditable(scope: Locator, selector: str, value: Optional[str]) -> None:
-    """Replace text inside a YouTube Studio contenteditable textbox."""
+    """Replace text inside a YouTube Studio contenteditable textbox without triggering Escape close."""
     if value is None:
         return
     box = scope.locator(selector).first
@@ -198,6 +199,11 @@ def _fill_contenteditable(scope: Locator, selector: str, value: Optional[str]) -
     box.press("ControlOrMeta+a")
     box.press("Backspace")
     box.fill(value)
+    # Blur textbox & click dialog header edge to close any `#hashtag` suggestion popup safely (never press Escape!)
+    box.evaluate("el => el.blur()")
+    header = scope.locator(".header").first
+    if header.count() > 0 and header.is_visible():
+        header.click(position={"x": 24, "y": 16})
 
 
 def _select_playlists(page: Page, dialog: Locator, playlists: list[str]) -> None:
@@ -260,12 +266,113 @@ def _set_video_location(dialog: Locator, location: Optional[str]) -> None:
     first_result.click()
 
 
+def _has_advanced_settings(cfg: UploadConfig) -> bool:
+    """Return True if any field inside SHOW MORE needs to be configured."""
+    return bool(
+        cfg.tags
+        or any(
+            val is not None
+            for val in (
+                cfg.paid_promotion,
+                cfg.altered_content,
+                cfg.auto_chapters,
+                cfg.featured_places,
+                cfg.auto_concepts,
+                cfg.video_language,
+                cfg.caption_certification,
+                cfg.title_desc_language,
+                cfg.recorded_date,
+                cfg.video_location,
+                cfg.license,
+                cfg.allow_embedding,
+                cfg.notify_subscribers,
+                cfg.shorts_remixing,
+                cfg.category,
+                cfg.comments_state,
+                cfg.comment_moderation,
+                cfg.allowed_commenters,
+                cfg.comment_sort,
+                cfg.show_likes,
+            )
+        )
+    )
+
+
+def _read_video_info(page: Page, dialog: Locator, fallback_filename: str) -> tuple[str, str]:
+    """Non-blocking read of video URL and filename across legacy and unified Studio UIs."""
+    video_link = ""
+    link_loc = page.locator(
+        'ytcp-uploads-dialog ytcp-video-info a#video-link, '
+        'ytcp-uploads-dialog ytcp-video-info a[href*="youtu"], '
+        'ytcp-video-share-dialog a[href*="youtu"]'
+    ).first
+    if link_loc.count() > 0:
+        video_link = (link_loc.get_attribute("href") or "").strip()
+
+    if not video_link:
+        vi_box = dialog.locator("ytcp-video-info").first
+        if vi_box.count() > 0:
+            vi_text = vi_box.inner_text()
+            m = re.search(r"https?://(?:www\.)?(?:youtube\.com|youtu\.be)/\S+", vi_text)
+            if m:
+                video_link = m.group(0).strip()
+
+    fname_loc = dialog.locator("ytcp-video-info #original-filename").first
+    original_filename = fname_loc.inner_text().strip() if fname_loc.count() > 0 else fallback_filename
+    return video_link, original_filename or fallback_filename
+
+
+def _close_upload_dialog_cleanly(page: Page, dialog: Locator) -> None:
+    """Best-effort close of ytcp-uploads-dialog so the browser session stays clean after a quota error."""
+    try:
+        close_icon = dialog.locator(
+            '#close-button button, ytcp-icon-button#close-button, button[aria-label="Close"], button[aria-label="Đóng"]'
+        ).first
+        if close_icon.count() > 0 and close_icon.is_visible():
+            close_icon.click(timeout=2000)
+            page.wait_for_timeout(400)
+            confirm_cancel = page.locator(
+                "ytcp-confirmation-dialog #confirm-button button, tp-yt-paper-dialog:visible #confirm-button button"
+            ).first
+            if confirm_cancel.count() > 0 and confirm_cancel.is_visible():
+                confirm_cancel.click(timeout=2000)
+    except Exception:
+        pass
+
+
+def _check_upload_error(page: Page, dialog: Locator) -> None:
+    """Raise RuntimeError immediately if YouTube Studio reports a blocking upload error (e.g. daily limit)."""
+    err_short_loc = dialog.locator(".error-short").first
+    if err_short_loc.count() > 0 and err_short_loc.is_visible():
+        short_txt = err_short_loc.inner_text().strip()
+        if short_txt:
+            details_loc = dialog.locator(".error-details").first
+            details_txt = details_loc.inner_text().strip() if details_loc.count() > 0 and details_loc.is_visible() else ""
+            msg = f"{short_txt} — {details_txt}" if details_txt else short_txt
+            _close_upload_dialog_cleanly(page, dialog)
+            raise RuntimeError(msg)
+
+
+def _wait_upload_initialized(page: Page, dialog: Locator, fallback_filename: str) -> tuple[str, str]:
+    """Wait briefly for YouTube to allocate the video link or surface a daily-limit/blocking error."""
+    for _ in range(24):  # up to 12s
+        _check_upload_error(page, dialog)
+        video_link, original_filename = _read_video_info(page, dialog, fallback_filename)
+        if video_link:
+            return video_link, original_filename
+        page.wait_for_timeout(500)
+    _check_upload_error(page, dialog)
+    return _read_video_info(page, dialog, fallback_filename)
+
+
 def _configure_advanced_section(page: Page, dialog: Locator, cfg: UploadConfig) -> None:
     """Expand SHOW MORE and apply all advanced metadata settings."""
+    if not _has_advanced_settings(cfg):
+        return
     toggle_btn = dialog.locator("ytcp-video-metadata-editor #toggle-button button").first
     toggle_btn.scroll_into_view_if_needed()
     toggle_btn.click()
-    dialog.locator("ytcp-video-metadata-editor-advanced").wait_for(state="visible")
+    dialog.locator("#tags-container input#text-input, ytcp-video-metadata-editor-advanced").first.wait_for(state="visible")
 
     if cfg.paid_promotion is not None:
         name = "VIDEO_PAID_PRODUCT_PLACEMENT_NOTIFY" if cfg.paid_promotion else "VIDEO_PAID_PRODUCT_PLACEMENT_NO"
@@ -399,18 +506,19 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     dialog.locator("tp-yt-paper-dialog#dialog, .title-row, #select-files-button").first.wait_for(state="visible", timeout=30000)
 
     # 2. Upload file
+    resolved_video_path = Path(cfg.video_path).expanduser().resolve()
     file_input = dialog.locator('input[type="file"][name="Filedata"]').first
-    file_input.set_input_files(str(Path(cfg.video_path).expanduser().resolve()))
+    file_input.set_input_files(str(resolved_video_path))
 
     # Wait for Details editor to load
     dialog.locator("#title-textarea #textbox").wait_for(state="visible", timeout=60000)
 
-    # 3. Read generated video link & filename
-    video_link = dialog.locator("ytcp-video-info a#video-link").first.get_attribute("href") or ""
-    original_filename = dialog.locator("ytcp-video-info #original-filename").first.inner_text().strip()
+    # 3. Wait for link allocation OR fail-fast if daily upload limit / blocking error occurs
+    video_link, original_filename = _wait_upload_initialized(page, dialog, resolved_video_path.name)
 
     # 4. Basic details
     _fill_contenteditable(dialog, "#title-textarea #textbox", cfg.title)
+    _check_upload_error(page, dialog)
     _fill_contenteditable(dialog, "#description-textarea #textbox", cfg.description)
 
     if cfg.thumbnail_path:
@@ -431,25 +539,43 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     # 5. SHOW MORE
     _configure_advanced_section(page, dialog, cfg)
 
-    # 6. Next -> Video elements -> Checks -> Visibility
+    # 6. Step through wizard until Visibility step is visible (handles 2/3/4-step wizards)
     next_btn = dialog.locator("#next-button button").first
-    for _ in range(3):
-        next_btn.click()
+    priv_radio = dialog.locator('tp-yt-paper-radio-button#private-radio-button[name="PRIVATE"], tp-yt-paper-radio-button[name="PRIVATE"]').first
+    for _ in range(8):
+        _check_upload_error(page, dialog)
+        if priv_radio.count() > 0 and priv_radio.is_visible():
+            break
+        if next_btn.count() > 0 and next_btn.is_visible():
+            next_btn.click()
+        page.wait_for_timeout(600)
+    _check_upload_error(page, dialog)
+    priv_radio.wait_for(state="visible", timeout=20000)
 
-    dialog.locator('tp-yt-paper-radio-button#private-radio-button[name="PRIVATE"]').wait_for(state="visible")
+    # Re-read video link once on Visibility step (usually generated by now)
+    if not video_link:
+        video_link, _ = _read_video_info(page, dialog, original_filename)
 
     # 7. Visibility / Schedule & Save
     _configure_visibility(page, dialog, cfg)
     if not cfg.dry_run:
-        dialog.locator("#done-button button").first.click()
+        done_btn = dialog.locator("#done-button button").first
+        for _ in range(180):
+            if done_btn.get_attribute("aria-disabled") != "true" and not done_btn.is_disabled():
+                break
+            page.wait_for_timeout(1000)
+        done_btn.click()
 
         # Wait for either the upload dialog to close OR a post-publish share/processing popup to appear, then close it
         dlg_inner = dialog.locator("tp-yt-paper-dialog#dialog").first
         close_btn = page.locator(
             "ytcp-video-share-dialog #close-button button, "
-            "ytcp-uploads-still-processing-dialog #close-button button"
+            "ytcp-uploads-still-processing-dialog #close-button button, "
+            "ytcp-uploads-still-processing-dialog ytcp-button button"
         ).first
         for _ in range(120):
+            if not video_link:
+                video_link, _ = _read_video_info(page, dialog, original_filename)
             if close_btn.count() > 0 and close_btn.is_visible():
                 close_btn.click()
                 break

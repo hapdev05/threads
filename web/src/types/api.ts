@@ -13,6 +13,8 @@ export interface SocialChannel {
   status: string;
   last_scanned_at: string;
   supported: boolean;
+  quota_exhausted?: boolean;
+  quota_exhausted_at?: string;
 }
 
 export interface StoredVideo {
@@ -31,7 +33,7 @@ export interface StoredThumbnail {
   preview_url: string;
 }
 
-export type ChannelJobStatus = "queued" | "running" | "success" | "error";
+export type ChannelJobStatus = "queued" | "running" | "success" | "quota_exceeded" | "error";
 export type PublishJobStatus = "queued" | "running" | "completed" | "partial" | "failed";
 
 export interface JobChannelState {
@@ -45,6 +47,7 @@ export interface JobChannelState {
   status: ChannelJobStatus;
   detail: string;
   video_link: string;
+  error_code?: string;
 }
 
 export interface PublishJob {
