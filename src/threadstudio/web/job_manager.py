@@ -282,6 +282,22 @@ class JobManager:
             job = self._jobs.get(job_id)
             return job.to_dict() if job else None
 
+    def has_active_job_for_source(self, source_type: str, source_id: str) -> bool:
+        """Return True if any queued or running publish job currently targets this source."""
+        clean_type = (source_type or "").strip()
+        clean_id = (source_id or "").strip()
+        if not clean_type or not clean_id:
+            return False
+        with self._lock:
+            for job in self._jobs.values():
+                if (
+                    job.status in ("queued", "running")
+                    and job.source_type == clean_type
+                    and job.source_id == clean_id
+                ):
+                    return True
+        return False
+
     def submit_job(
         self,
         *,

@@ -305,6 +305,12 @@ export function JobQueuePanel({
                       <div className="dim" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {g.source_url ? `${g.source_url} · ${g.created_at}` : g.created_at}
                       </div>
+                      {typeof g.bgm_volume_pct === "number" && (
+                        <div className="dim" style={{ fontSize: 11, marginTop: 2 }}>
+                          Nhạc nền: {g.bgm_enabled && g.bgm_volume_pct > 0 ? `${g.bgm_volume_pct}%` : "Tắt"} · SFX:{" "}
+                          {g.sfx_enabled && (g.sfx_volume_pct ?? 0) > 0 ? `${g.sfx_volume_pct}%` : "Tắt"}
+                        </div>
+                      )}
                     </div>
                     <span className={`status-badge ${genBadgeClass(g.stage)}`}>
                       {renderStatusIcon(g.stage)}

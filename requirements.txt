@@ -4,6 +4,7 @@ edge-tts>=6.1.0
 playwright>=1.40.0,<1.63
 camoufox[geoip]>=0.5.9
 Pillow>=10.0.0
+skia-python>=144.0
 numpy>=1.26.0
 soundfile>=0.12.0
 aiohttp>=3.9.0

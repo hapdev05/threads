@@ -13,3 +13,4 @@ snaptik.vn_*.mp4
 node_modules
 .env
 web_gen_jobs.json
+*.tsbuildinfo

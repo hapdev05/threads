@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import logging
 from pathlib import Path
@@ -56,7 +57,48 @@ def format_tts_error(exc: Exception) -> str:
 
 
 def _is_male_voice_hint(voice_str: str) -> bool:
-    return any(k in voice_str for k in ("BV075", "BV560", "Nam", "Đăng", "Minh", "Adam", "male"))
+    low = (voice_str or "").lower()
+    if "female" in low and "male_" not in low.replace("female_", ""):
+        return False
+    return any(
+        k in low
+        for k in ("bv075", "bv560", "multi_male", "namminh", "hải đăng", "thiện minh", "adam", "_male")
+    )
+
+
+def _normalize_author_key(seg: SegmentItem) -> str:
+    """Return a canonical author identifier for speaker-consistent voice assignment."""
+    cleaned = (seg.username or "").strip().lstrip("@").lower()
+    if not cleaned or cleaned in {"threads_user", "unknown"}:
+        return f"__anon:{seg.seg_id}"
+    return cleaned
+
+
+@lru_cache(maxsize=1)
+def _cached_capcut_voices() -> tuple[VoiceOption, ...]:
+    items: list[VoiceOption] = []
+    try:
+        from capcut_tts_api import CapCutClient
+
+        client = CapCutClient(timeout=15)
+        for v in client.list_voices(lang="vi-VN"):
+            if "Neural" in v.voice_type:
+                continue
+            disp_name = v.display_name.strip()
+            if "felipe" in v.voice_type:
+                disp_name += " (Lơ lớ / Foreign Accent)"
+            items.append(
+                VoiceOption(
+                    full_id=f"capcut:{v.voice_type}",
+                    provider="capcut",
+                    raw_voice=v.voice_type,
+                    display_name=f"{disp_name} ({v.voice_type})",
+                    badge="CapCut",
+                )
+            )
+    except Exception:
+        pass
+    return tuple(items)
 
 
 @dataclass(frozen=True)
@@ -101,35 +143,8 @@ class TTSRouter:
 
     @staticmethod
     def available_voices() -> list[VoiceOption]:
-        voices: list[VoiceOption] = []
-        # 1. Load all Vietnamese voices from K07VN/capcut-tts-api catalog
-        try:
-            from capcut_tts_api import CapCutClient
-
-            client = CapCutClient(timeout=15)
-            for v in client.list_voices(lang="vi-VN"):
-                if "Neural" in v.voice_type:
-                    # Handled natively by Edge-TTS provider below
-                    continue
-                disp_name = v.display_name.strip()
-                if "felipe" in v.voice_type:
-                    disp_name += " (Lơ lớ / Foreign Accent)"
-                voices.append(
-                    VoiceOption(
-                        full_id=f"capcut:{v.voice_type}",
-                        provider="capcut",
-                        raw_voice=v.voice_type,
-                        display_name=f"{disp_name} ({v.voice_type})",
-                        badge="CapCut",
-                    )
-                )
-        except Exception:
-            pass
-
-        # 2. Edge-TTS neural voices
+        voices: list[VoiceOption] = list(_cached_capcut_voices())
         voices.extend(_EDGE_VOICES)
-
-        # 3. VieNeu-TTS v3 Turbo presets & instant voice clone
         voices.extend(_VIENEU_PRESETS)
         return voices
 
@@ -147,20 +162,42 @@ class TTSRouter:
         pool: list[str],
         mode: str = VoiceAssignMode.RANDOM.value,
     ) -> None:
+        """Assign voices deterministically per unique author so the same user keeps one voice."""
         usable = [v for v in pool if v] or ["capcut:BV421_vivn_streaming", "capcut:BV075_streaming"]
-        prev = ""
-        for idx, seg in enumerate(segments):
+
+        # Pass 1: preserve already-valid voices (e.g. checkpoint resume / manual override) per author
+        voice_by_author: dict[str, str] = {}
+        for seg in segments:
             if seg.voice_id and seg.voice_id in usable:
+                voice_by_author.setdefault(_normalize_author_key(seg), seg.voice_id)
+
+        # Pass 2: reuse existing author voice or pick a new one for each unseen author
+        author_idx = len(voice_by_author)
+        last_picked = ""
+        for seg in segments:
+            author_key = _normalize_author_key(seg)
+            if seg.voice_id and seg.voice_id in usable:
+                voice_by_author.setdefault(author_key, seg.voice_id)
+                last_picked = seg.voice_id
                 continue
+
+            if author_key in voice_by_author:
+                seg.voice_id = voice_by_author[author_key]
+                last_picked = seg.voice_id
+                continue
+
             if mode == VoiceAssignMode.SINGLE.value or len(usable) == 1:
-                seg.voice_id = usable[0]
+                picked = usable[0]
             elif mode == VoiceAssignMode.ROUND_ROBIN.value:
-                seg.voice_id = usable[idx % len(usable)]
+                picked = usable[author_idx % len(usable)]
             else:
-                choices = [v for v in usable if v != prev] or usable
+                choices = [v for v in usable if v != last_picked] or usable
                 picked = random.choice(choices)
-                seg.voice_id = picked
-                prev = picked
+
+            author_idx += 1
+            voice_by_author[author_key] = picked
+            seg.voice_id = picked
+            last_picked = picked
 
     def synthesize_single(
         self,

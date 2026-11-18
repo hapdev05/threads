@@ -28,6 +28,7 @@ from ..services.donut_provider import DonutProvider
 from .account_manager import AccountManager
 from .generation_manager import GenerationManager
 from .job_manager import JobManager
+from .settings_service import SettingsService
 from .upload_store import UploadStore
 
 logger = logging.getLogger("threadstudio.web")
@@ -317,6 +318,7 @@ async def _cors_middleware(request: web.Request, handler):
 def create_app(
     *,
     settings: AppSettings | None = None,
+    settings_path: Path | None = None,
     channel_store: ChannelStore | None = None,
     upload_store: UploadStore | None = None,
     job_manager: JobManager | None = None,
@@ -325,7 +327,7 @@ def create_app(
     dist_dir: Path | None = None,
     register_default_providers: bool = True,
 ) -> web.Application:
-    cfg = settings or AppSettings.load()
+    cfg = settings or AppSettings.load(settings_path)
     if register_default_providers:
         _ensure_providers(cfg)
 
@@ -339,6 +341,17 @@ def create_app(
     )
     if getattr(gen_mgr, "_upload_store", None) is None:
         gen_mgr._upload_store = uploads
+
+    def _on_studio_settings_updated(updated_cfg: AppSettings) -> None:
+        uploads.output_dir = updated_cfg.resolved_output_root().resolve()
+        gen_mgr.refresh_runtime_settings()
+        jobs.emit_event("generated_videos_updated", {"videos": gen_mgr.list_generated_videos()})
+
+    studio_settings = SettingsService(
+        cfg,
+        settings_path=settings_path,
+        on_updated=_on_studio_settings_updated,
+    )
 
     def _serialize_channel(ch: SocialChannel) -> dict:
         d = ch.to_dict()
@@ -384,11 +397,21 @@ def create_app(
             return
         links = [str(c.get("video_link")) for c in channels if c.get("video_link")]
         any_ok = any(c.get("status") == "success" for c in channels)
-        gen_mgr.update_sidecar_publish_status(
-            source_id,
-            "published" if any_ok else "pending",
-            links=links,
-        )
+        publish_at = str(job_dict.get("publish_at") or "").strip() or None
+        if any_ok:
+            gen_mgr.update_sidecar_publish_status(
+                source_id,
+                "scheduled" if publish_at else "published",
+                links=links,
+                scheduled_at=publish_at,
+            )
+        else:
+            gen_mgr.update_sidecar_publish_status(
+                source_id,
+                "pending",
+                links=links,
+                restore_on_fail=True,
+            )
 
     if jobs._on_job_finished is None:
         jobs._on_job_finished = _sync_sidecar_on_publish_finish
@@ -400,10 +423,28 @@ def create_app(
         middlewares=[_cors_middleware],
     )
 
+    reconcile_task: asyncio.Task[None] | None = None
+
+    async def _schedule_reconcile_loop() -> None:
+        try:
+            while True:
+                await asyncio.sleep(15.0)
+                await asyncio.to_thread(gen_mgr.reconcile_scheduled_videos)
+        except asyncio.CancelledError:
+            pass
+
     async def on_startup(_app: web.Application) -> None:
+        nonlocal reconcile_task
         jobs.bind_loop(asyncio.get_running_loop())
+        reconcile_task = asyncio.create_task(_schedule_reconcile_loop())
 
     async def on_cleanup(_app: web.Application) -> None:
+        if reconcile_task is not None and not reconcile_task.done():
+            reconcile_task.cancel()
+            try:
+                await reconcile_task
+            except asyncio.CancelledError:
+                pass
         jobs.shutdown()
         acct_mgr.shutdown()
 
@@ -668,6 +709,27 @@ def create_app(
         if not urls:
             return web.json_response({"error": "Vui lòng dán ít nhất 1 link Threads."}, status=400)
 
+        bgm_volume_pct = (
+            int(body["bgm_volume_pct"])
+            if "bgm_volume_pct" in body and body["bgm_volume_pct"] is not None
+            else None
+        )
+        sfx_volume_pct = (
+            int(body["sfx_volume_pct"])
+            if "sfx_volume_pct" in body and body["sfx_volume_pct"] is not None
+            else None
+        )
+        bgm_enabled = (
+            bool(body["bgm_enabled"])
+            if "bgm_enabled" in body and body["bgm_enabled"] is not None
+            else None
+        )
+        sfx_enabled = (
+            bool(body["sfx_enabled"])
+            if "sfx_enabled" in body and body["sfx_enabled"] is not None
+            else None
+        )
+
         created = gen_mgr.enqueue_urls(
             urls=urls,
             comment_mode=str(body.get("comment_mode") or cfg.comment_mode),
@@ -678,6 +740,10 @@ def create_app(
             use_ai_normalizer=bool(body.get("use_ai_normalizer", True)),
             generate_high_ctr_metadata=bool(body.get("generate_high_ctr_metadata", True)),
             require_review=bool(body.get("require_review", False)),
+            bgm_volume_pct=bgm_volume_pct,
+            sfx_volume_pct=sfx_volume_pct,
+            bgm_enabled=bgm_enabled,
+            sfx_enabled=sfx_enabled,
             layout_dict=body.get("layout") if isinstance(body.get("layout"), dict) else None,
         )
         return web.json_response({"jobs": created}, status=202)
@@ -762,6 +828,34 @@ def create_app(
     async def handle_generated_videos(_request: web.Request) -> web.Response:
         return web.json_response({"videos": gen_mgr.list_generated_videos()})
 
+    async def handle_delete_generated_video(request: web.Request) -> web.Response:
+        video_rel_path = request.query.get("video_rel_path", "").strip()
+        if not video_rel_path:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    video_rel_path = str(body.get("video_rel_path") or "").strip()
+            except Exception:
+                pass
+        if not video_rel_path:
+            return web.json_response({"error": "Thiếu video_rel_path."}, status=400)
+
+        if jobs.has_active_job_for_source("output", video_rel_path):
+            return web.json_response(
+                {"error": "Video đang trong hàng đợi hoặc đang tải lên kênh, vui lòng đợi hoàn tất trước khi xóa."},
+                status=409,
+            )
+
+        try:
+            result = await asyncio.to_thread(gen_mgr.delete_generated_video, video_rel_path)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        return web.json_response(result)
+
     async def handle_put_generated_video_thumbnail(request: web.Request) -> web.Response:
         try:
             body = await request.json()
@@ -837,6 +931,103 @@ def create_app(
             return web.json_response({"error": f"Không thể tạo Metadata High CTR: {exc}"}, status=500)
 
         return web.json_response({"metadata": meta.to_dict()})
+
+    # --- Studio Settings, AI Keys, Voice Studio & Media Folders Handlers ---
+    async def handle_get_studio_settings(_request: web.Request) -> web.Response:
+        payload = await asyncio.to_thread(studio_settings.get_public_payload)
+        return web.json_response(payload)
+
+    async def handle_put_studio_settings(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+        try:
+            payload = await asyncio.to_thread(studio_settings.update_settings, body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Không thể lưu cài đặt: {exc}"}, status=500)
+        return web.json_response(payload)
+
+    async def handle_test_gemini(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        api_key = str(body.get("api_key") or "").strip() if isinstance(body, dict) else ""
+        model = str(body.get("model") or "").strip() if isinstance(body, dict) else ""
+        try:
+            res = await asyncio.to_thread(
+                studio_settings.test_gemini_connection,
+                api_key=api_key,
+                model=model,
+            )
+        except GeminiClientError as exc:
+            status_code = 400 if exc.missing_key else 502
+            return web.json_response({"error": str(exc)}, status=status_code)
+        except Exception as exc:
+            return web.json_response({"error": f"Kiểm tra Gemini thất bại: {exc}"}, status=502)
+        return web.json_response(res)
+
+    async def handle_upload_clone_sample(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        field = await reader.next()
+        while field is not None and field.name != "file":
+            field = await reader.next()
+        if field is None:
+            return web.json_response({"error": "Thiếu trường 'file' trong multipart form."}, status=400)
+
+        filename = field.filename or "voice_sample.wav"
+        chunks: list[bytes] = []
+        total_bytes = 0
+        max_bytes = 25 * 1024 * 1024
+        try:
+            while True:
+                chunk = await field.read_chunk(256 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    return web.json_response({"error": "File âm thanh mẫu vượt quá 25 MB."}, status=400)
+                chunks.append(chunk)
+            saved = await asyncio.to_thread(studio_settings.save_clone_sample, filename, b"".join(chunks))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Không thể lưu file mẫu: {exc}"}, status=500)
+        return web.json_response({"sample": saved}, status=201)
+
+    async def handle_list_voices(_request: web.Request) -> web.Response:
+        payload = await asyncio.to_thread(studio_settings.list_voices_payload)
+        return web.json_response(payload)
+
+    async def handle_preview_voice(request: web.Request) -> web.StreamResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+        text = str(body.get("text") or "").strip()
+        voice_id = str(body.get("voice_id") or "").strip()
+        speed = body.get("speed")
+        try:
+            wav_path, cache_hit = await asyncio.to_thread(
+                studio_settings.synthesize_voice_preview,
+                text=text,
+                voice_id=voice_id,
+                speed=float(speed) if speed is not None else None,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Không thể tạo giọng nghe thử: {exc}"}, status=500)
+        return web.FileResponse(
+            path=wav_path,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Preview-Cache": "hit" if cache_hit else "miss",
+            },
+        )
 
     # --- Accounts, Browser Profiles & Multi-Threaded Channel Scanning Handlers ---
     async def handle_get_account_settings(_request: web.Request) -> web.Response:
@@ -1154,6 +1345,12 @@ def create_app(
         return web.Response(text="index.html not found", status=404)
 
     app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/settings", handle_get_studio_settings)
+    app.router.add_put("/api/settings", handle_put_studio_settings)
+    app.router.add_post("/api/settings/test-gemini", handle_test_gemini)
+    app.router.add_post("/api/settings/clone-sample", handle_upload_clone_sample)
+    app.router.add_get("/api/voices", handle_list_voices)
+    app.router.add_post("/api/voices/preview", handle_preview_voice)
     app.router.add_get("/api/accounts/settings", handle_get_account_settings)
     app.router.add_put("/api/accounts/settings", handle_put_account_settings)
     app.router.add_get("/api/profiles", handle_list_profiles)
@@ -1193,6 +1390,7 @@ def create_app(
     app.router.add_post("/api/generate/jobs/{job_id}/resume", handle_resume_gen_job)
     app.router.add_post("/api/generate/jobs/{job_id}/cancel", handle_cancel_gen_job)
     app.router.add_get("/api/generated-videos", handle_generated_videos)
+    app.router.add_delete("/api/generated-videos", handle_delete_generated_video)
     app.router.add_put("/api/generated-videos/thumbnail", handle_put_generated_video_thumbnail)
     app.router.add_post("/api/ai/generate-metadata", handle_ai_generate_metadata)
 

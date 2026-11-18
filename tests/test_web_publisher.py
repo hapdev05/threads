@@ -20,7 +20,7 @@ from threadstudio.core.models import LayoutConfig, SegmentItem, VideoJob
 from threadstudio.services.browser_provider import load_dotenv_if_present, resolve_browser_headless
 from threadstudio.services.channel_store import ChannelStore, SocialChannel
 from threadstudio.services.publisher import PublishChannelResult
-from threadstudio.web.card_renderer_pil import render_cards_for_job_pil
+from threadstudio.web.card_renderer_skia import render_cards_for_job_skia
 from threadstudio.web.generation_manager import GenerationManager
 from threadstudio.web.job_manager import JobManager
 from threadstudio.web.server import create_app
@@ -55,8 +55,10 @@ class TestUploadStore(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.allocate_upload_target("malware.exe")
 
-    def test_pure_pillow_card_renderer_has_zero_qt_dependency(self) -> None:
+    def test_skia_card_renderer_renders_color_emoji_and_zero_qt_dependency(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
+        import numpy as np
+        from PIL import Image
 
         with tempfile.TemporaryDirectory() as tmp:
             cards_dir = Path(tmp) / "cards"
@@ -65,7 +67,7 @@ class TestUploadStore(unittest.TestCase):
                     seg_id="s0",
                     is_root_post=True,
                     username="crab.4302948",
-                    raw_text="Mình vừa đi một chuyến Đà Lạt về, sương mù đẹp cực kỳ mọi người ơi!",
+                    raw_text="Mình vừa đi Đà Lạt về, sương mù đẹp cực kỳ 😭🔥🧎‍♀️🇻🇳!",
                     likes=1540,
                     replies=82,
                     reposts=19,
@@ -74,18 +76,22 @@ class TestUploadStore(unittest.TestCase):
                     seg_id="s1",
                     is_root_post=False,
                     username="nguoila_oi",
-                    raw_text="Cho mình xin lịch trình quán cà phê trên đồi với ạ!",
+                    raw_text="Cho mình xin lịch trình quán cà phê trên đồi với ạ ❤️🤣👍!",
                     likes=320,
                 ),
             ]
             layout = LayoutConfig(card_theme="light", card_radius_px=16, hide_username=False)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                pool.submit(render_cards_for_job_pil, segs, layout, cards_dir).result()
+                pool.submit(render_cards_for_job_skia, segs, layout, cards_dir).result()
 
             for seg in segs:
                 p = Path(seg.card_png_path)
                 self.assertTrue(p.is_file())
                 self.assertGreater(p.stat().st_size, 5000)
+                # Verify color emoji pixels exist (not grayscale-only tofu boxes)
+                arr = np.array(Image.open(p).convert("RGB"))
+                chroma = np.max(arr, axis=2) - np.min(arr, axis=2)
+                self.assertGreater(int(np.sum(chroma > 25)), 120)
 
         self.assertNotIn("PyQt6", sys.modules)
         self.assertNotIn("fluent_blue", sys.modules)
@@ -1781,6 +1787,71 @@ class TestTTSResilienceAndCache(unittest.TestCase):
             self.assertTrue(segs[0].audio_wav_path.endswith("00_root.wav"))
             self.assertTrue(segs[1].audio_wav_path.endswith("01_cmt_01.wav"))
 
+    def test_assign_voices_speaker_consistent_per_author_across_modes(self) -> None:
+        from threadstudio.core.models import VoiceAssignMode
+        from threadstudio.tts.router import TTSRouter, _is_male_voice_hint
+
+        # Verify female voices containing 'male' substring are never misclassified as male
+        self.assertFalse(_is_male_voice_hint("capcut:multi_female_yangguangnv_uranus_bigtts"))
+        self.assertFalse(_is_male_voice_hint("capcut:BV421_vivn_streaming"))
+        self.assertTrue(_is_male_voice_hint("capcut:multi_male_felipe_uranus_bigtts"))
+        self.assertTrue(_is_male_voice_hint("capcut:BV075_streaming"))
+
+        pool = [
+            "capcut:BV421_vivn_streaming",
+            "capcut:BV075_streaming",
+            "capcut:BV074_streaming",
+            "edge:vi-VN-NamMinhNeural",
+        ]
+        router = TTSRouter()
+
+        # 1. RANDOM mode: Author A (root, cmt1, cmt2) shares one voice; Author B (cmt3, cmt5) shares one voice
+        segs_random = [
+            SegmentItem(seg_id="root", is_root_post=True, username="@AuthorA", raw_text="Post A"),
+            SegmentItem(seg_id="cmt_01", is_root_post=False, username="authora", raw_text="Reply A1"),
+            SegmentItem(seg_id="cmt_02", is_root_post=False, username="AuthorA", raw_text="Reply A2"),
+            SegmentItem(seg_id="cmt_03", is_root_post=False, username="author_b", raw_text="Reply B1"),
+            SegmentItem(seg_id="cmt_04", is_root_post=False, username="author_c", raw_text="Reply C1"),
+            SegmentItem(seg_id="cmt_05", is_root_post=False, username="@author_b", raw_text="Reply B2"),
+        ]
+        router.assign_voices(segs_random, pool, mode=VoiceAssignMode.RANDOM.value)
+        self.assertEqual(segs_random[0].voice_id, segs_random[1].voice_id)
+        self.assertEqual(segs_random[1].voice_id, segs_random[2].voice_id)
+        self.assertEqual(segs_random[3].voice_id, segs_random[5].voice_id)
+        self.assertNotEqual(segs_random[0].voice_id, segs_random[3].voice_id)
+
+        # Re-running assign_voices on checkpoint resume preserves same author voices
+        segs_random.append(
+            SegmentItem(seg_id="cmt_06", is_root_post=False, username="authora", raw_text="Reply A3")
+        )
+        router.assign_voices(segs_random, pool, mode=VoiceAssignMode.RANDOM.value)
+        self.assertEqual(segs_random[6].voice_id, segs_random[0].voice_id)
+
+        # 2. ROUND_ROBIN mode: rotates by unique author, not raw segment index
+        segs_rr = [
+            SegmentItem(seg_id="root", is_root_post=True, username="author_a", raw_text="Post A"),
+            SegmentItem(seg_id="cmt_01", is_root_post=False, username="author_a", raw_text="Reply A1"),
+            SegmentItem(seg_id="cmt_02", is_root_post=False, username="author_a", raw_text="Reply A2"),
+            SegmentItem(seg_id="cmt_03", is_root_post=False, username="author_b", raw_text="Reply B1"),
+            SegmentItem(seg_id="cmt_04", is_root_post=False, username="author_c", raw_text="Reply C1"),
+            SegmentItem(seg_id="cmt_05", is_root_post=False, username="author_b", raw_text="Reply B2"),
+        ]
+        router.assign_voices(segs_rr, pool, mode=VoiceAssignMode.ROUND_ROBIN.value)
+        self.assertEqual(segs_rr[0].voice_id, pool[0])
+        self.assertEqual(segs_rr[1].voice_id, pool[0])
+        self.assertEqual(segs_rr[2].voice_id, pool[0])
+        self.assertEqual(segs_rr[3].voice_id, pool[1])
+        self.assertEqual(segs_rr[5].voice_id, pool[1])
+        self.assertEqual(segs_rr[4].voice_id, pool[2])
+
+        # 3. SINGLE mode: everyone uses usable[0]
+        segs_single = [
+            SegmentItem(seg_id="root", is_root_post=True, username="a", raw_text="1"),
+            SegmentItem(seg_id="cmt_01", is_root_post=False, username="b", raw_text="2"),
+        ]
+        router.assign_voices(segs_single, pool, mode=VoiceAssignMode.SINGLE.value)
+        self.assertEqual([s.voice_id for s in segs_single], [pool[0], pool[0]])
+
 
 class TestYouTubeBrandAccountSwitching(unittest.TestCase):
     def test_publisher_passes_channel_handle_and_name_to_youtube_upload_config(self) -> None:
@@ -2561,6 +2632,521 @@ class TestGenericWarningPipelineAndYouTubePopup(AioHTTPTestCase):
 
         ch_list_after = (await (await self.client.get("/api/channels")).json())["channels"]
         self.assertEqual(ch_list_after[0]["warnings"], [])
+
+
+class TestScheduledVideoAndDeleteAPI(AioHTTPTestCase):
+    async def get_application(self):
+        import threading
+
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.output_dir = root / "output"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_store = UploadStore(
+            upload_dir=root / "uploads",
+            output_dir=self.output_dir,
+            thumbnail_dir=root / "thumbs",
+        )
+        self.channel_store = ChannelStore(path=root / "channels.json")
+        self.yt_ch = SocialChannel(
+            platform="youtube",
+            account_id="UC_SCHED",
+            display_name="Sched YT",
+            profile_id="prof-s",
+            provider_id="camoufox",
+        )
+        self.channel_store.upsert(self.yt_ch)
+
+        self._gate = threading.Event()
+        self._gate.set()
+        self._fail_next = False
+
+        def fake_publish(channels, _req, **_kwargs):
+            self._gate.wait(timeout=5.0)
+            if self._fail_next:
+                self._fail_next = False
+                return [
+                    PublishChannelResult(channel=ch, ok=False, detail="Simulated network failure")
+                    for ch in channels
+                ]
+            return [
+                PublishChannelResult(
+                    channel=ch,
+                    ok=True,
+                    detail="Thành công",
+                    video_link="https://youtu.be/sched123",
+                )
+                for ch in channels
+            ]
+
+        self.settings = AppSettings(output_root=str(self.output_dir))
+        self.job_manager = JobManager(
+            store_path=root / "web_jobs.json",
+            max_concurrent_jobs=1,
+            publish_fn=fake_publish,
+        )
+        self.gen_manager = GenerationManager(
+            self.settings,
+            store_path=root / "web_gen_jobs.json",
+            emit_event=self.job_manager.emit_event,
+            upload_store=self.upload_store,
+        )
+        dist_dir = root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        (dist_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+        return create_app(
+            settings=self.settings,
+            channel_store=self.channel_store,
+            upload_store=self.upload_store,
+            job_manager=self.job_manager,
+            generation_manager=self.gen_manager,
+            dist_dir=dist_dir,
+            register_default_providers=False,
+        )
+
+    async def tearDownAsync(self) -> None:
+        self._gate.set()
+        self.gen_manager._pipeline._executor.shutdown(wait=False)
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    async def test_scheduled_publish_auto_transitions_and_safe_project_delete(self) -> None:
+        import json
+        from datetime import datetime, timedelta
+
+        # 1. Seed a generated project folder with sub-assets and matching VideoJob
+        proj_dir = self.output_dir / "threads-20261118-sched001"
+        (proj_dir / "audio").mkdir(parents=True, exist_ok=True)
+        (proj_dir / "cards").mkdir(parents=True, exist_ok=True)
+        (proj_dir / "audio" / "00_root.wav").write_bytes(b"RIFFfake")
+        (proj_dir / "cards" / "00_root.png").write_bytes(b"PNGfake")
+        mp4_path = proj_dir / "sched_demo.mp4"
+        mp4_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+
+        vjob = VideoJob(
+            job_id="sched001",
+            source_url="https://www.threads.com/@u/post/SCHED",
+            output_dir=str(proj_dir),
+            output_mp4=str(mp4_path),
+            stage="completed",
+            segments=[SegmentItem(seg_id="root", is_root_post=True, username="u", raw_text="Lịch đăng")],
+        )
+        self.gen_manager._pipeline.jobs[vjob.job_id] = vjob
+        self.gen_manager._pipeline.job_order.append(vjob.job_id)
+        sidecar_path = self.gen_manager.write_sidecar_for_job(vjob, mp4_path)
+
+        # 2. Publish with a future publish_at -> sidecar becomes "scheduled"
+        future_iso = (datetime.now() + timedelta(hours=2)).isoformat(timespec="minutes")
+        pub_resp = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "threads-20261118-sched001/sched_demo.mp4",
+                "channel_uids": [self.yt_ch.uid],
+                "title": "Scheduled Video",
+                "visibility": "PUBLIC",
+                "publish_at": future_iso,
+            },
+        )
+        self.assertEqual(pub_resp.status, 202)
+        pub_job_id = (await pub_resp.json())["job"]["id"]
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            st = (await (await self.client.get(f"/api/jobs/{pub_job_id}")).json())["job"]["status"]
+            if st in ("completed", "failed"):
+                break
+        self.assertEqual(st, "completed")
+
+        vids1 = (await (await self.client.get("/api/generated-videos")).json())["videos"]
+        self.assertEqual(vids1[0]["publish_status"], "scheduled")
+        self.assertEqual(vids1[0]["scheduled_at"], future_iso)
+
+        # 3. A failed follow-up publish must restore "scheduled", NOT downgrade to "pending"
+        self._fail_next = True
+        pub_fail = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "threads-20261118-sched001/sched_demo.mp4",
+                "channel_uids": [self.yt_ch.uid],
+                "title": "Retry Fail",
+                "visibility": "PUBLIC",
+            },
+        )
+        fail_job_id = (await pub_fail.json())["job"]["id"]
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            st2 = (await (await self.client.get(f"/api/jobs/{fail_job_id}")).json())["job"]["status"]
+            if st2 in ("completed", "failed"):
+                break
+        self.assertEqual(st2, "failed")
+        vids_restored = (await (await self.client.get("/api/generated-videos")).json())["videos"]
+        self.assertEqual(vids_restored[0]["publish_status"], "scheduled")
+        self.assertEqual(vids_restored[0]["scheduled_at"], future_iso)
+
+        # 4. Simulate scheduled_at passing -> GET /api/generated-videos reconciles to "published"
+        raw_sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        raw_sc["scheduled_at"] = (datetime.now() - timedelta(minutes=2)).isoformat(timespec="minutes")
+        sidecar_path.write_text(json.dumps(raw_sc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        vids2 = (await (await self.client.get("/api/generated-videos")).json())["videos"]
+        self.assertEqual(vids2[0]["publish_status"], "published")
+        self.assertEqual(vids2[0]["scheduled_at"], "")
+        persisted_sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted_sc["publish_status"], "published")
+
+        # 5. Deletion is blocked with 409 Conflict while a publish job is actively running
+        self._gate.clear()
+        active_pub = await self.client.post(
+            "/api/publish",
+            json={
+                "source_type": "output",
+                "source_id": "threads-20261118-sched001/sched_demo.mp4",
+                "channel_uids": [self.yt_ch.uid],
+                "title": "Busy",
+                "visibility": "PUBLIC",
+            },
+        )
+        active_jid = (await active_pub.json())["job"]["id"]
+        await asyncio.sleep(0.05)
+        conflict_del = await self.client.delete(
+            "/api/generated-videos?video_rel_path=threads-20261118-sched001/sched_demo.mp4"
+        )
+        self.assertEqual(conflict_del.status, 409)
+        self.assertTrue(proj_dir.exists())
+
+        self._gate.set()
+        for _ in range(30):
+            await asyncio.sleep(0.05)
+            if (await (await self.client.get(f"/api/jobs/{active_jid}")).json())["job"]["status"] == "completed":
+                break
+
+        # 6. Path traversal rejected
+        trav_del = await self.client.delete("/api/generated-videos?video_rel_path=../secret.mp4")
+        self.assertEqual(trav_del.status, 404)
+
+        # 7. Deleting the generated video deletes the entire project dir AND cleans up the VideoJob
+        ok_del = await self.client.delete(
+            "/api/generated-videos?video_rel_path=threads-20261118-sched001/sched_demo.mp4"
+        )
+        self.assertEqual(ok_del.status, 200)
+        del_payload = await ok_del.json()
+        self.assertEqual(del_payload["deleted_project_dir"], "threads-20261118-sched001")
+        self.assertEqual(del_payload["deleted_job_id"], "sched001")
+        self.assertFalse(proj_dir.exists())
+        self.assertNotIn("sched001", self.gen_manager._pipeline.jobs)
+
+        # 8. Deleting a root-level flat file under output/ never wipes output_dir itself
+        flat_mp4 = self.output_dir / "flat_only.mp4"
+        flat_json = self.output_dir / "flat_only.json"
+        flat_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+        flat_json.write_text(
+            json.dumps({"version": 1, "id": "vid-flat", "video_rel_path": "flat_only.mp4"}),
+            encoding="utf-8",
+        )
+        flat_del = await self.client.delete("/api/generated-videos?video_rel_path=flat_only.mp4")
+        self.assertEqual(flat_del.status, 200)
+        self.assertEqual((await flat_del.json())["deleted_project_dir"], "")
+        self.assertFalse(flat_mp4.exists())
+        self.assertFalse(flat_json.exists())
+        self.assertTrue(self.output_dir.is_dir())
+
+
+class TestAudioMixSlidersAndStudioSettingsAPI(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.output_dir = root / "output"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.settings_path = root / "settings.json"
+
+        self.bg_dir = root / "bg"
+        self.sub_dir = root / "sub"
+        self.bgm_dir = root / "bgm"
+        self.sfx_dir = root / "sfx"
+        for d in (self.bg_dir, self.sub_dir, self.bgm_dir, self.sfx_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (self.bg_dir / "bg1.mp4").write_bytes(b"bg")
+        (self.bgm_dir / "lofi.mp3").write_bytes(b"bgm")
+        (self.sfx_dir / "pop.mp3").write_bytes(b"sfx")
+        (self.sfx_dir / "boom.wav").write_bytes(b"sfx2")
+
+        from threadstudio.core.models import MediaConfig
+
+        self.settings = AppSettings(
+            output_root=str(self.output_dir),
+            gemini_api_key="AIzaTestInitialKey9876",
+            gemini_model="gemini-3.8-flash",
+            media=MediaConfig(
+                bg_video_dir=str(self.bg_dir),
+                sub_video_dir=str(self.sub_dir),
+                bgm_dir=str(self.bgm_dir),
+                sfx_dir=str(self.sfx_dir),
+                bgm_enabled=True,
+                bgm_volume_pct=20,
+                sfx_enabled=False,
+                sfx_volume_pct=40,
+            ),
+        )
+        self.settings.save(self.settings_path)
+        self.channel_store = ChannelStore(path=root / "channels.json")
+        self.job_manager = JobManager(store_path=root / "web_jobs.json", max_concurrent_jobs=1)
+        self.gen_manager = GenerationManager(
+            self.settings,
+            store_path=root / "web_gen_jobs.json",
+            emit_event=self.job_manager.emit_event,
+        )
+        dist_dir = root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        (dist_dir / "index.html").write_text("<html><body>Settings Test</body></html>", encoding="utf-8")
+
+        return create_app(
+            settings=self.settings,
+            settings_path=self.settings_path,
+            channel_store=self.channel_store,
+            upload_store=UploadStore(upload_dir=root / "uploads", output_dir=self.output_dir),
+            job_manager=self.job_manager,
+            generation_manager=self.gen_manager,
+            dist_dir=dist_dir,
+            register_default_providers=False,
+        )
+
+    async def tearDownAsync(self) -> None:
+        self.gen_manager._pipeline._executor.shutdown(wait=False)
+        self.job_manager.shutdown()
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    async def test_generate_snapshots_bgm_and_sfx_sliders_including_zero(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(self.gen_manager._pipeline, "enqueue_jobs", return_value=None) as mock_enq:
+            resp_a = await self.client.post(
+                "/api/generate",
+                json={
+                    "urls": ["https://www.threads.com/@a/post/P1"],
+                    "bgm_volume_pct": 35,
+                    "sfx_volume_pct": 55,
+                },
+            )
+            self.assertEqual(resp_a.status, 202)
+            dto_a = (await resp_a.json())["jobs"][0]
+            self.assertTrue(dto_a["bgm_enabled"])
+            self.assertEqual(dto_a["bgm_volume_pct"], 35)
+            self.assertTrue(dto_a["sfx_enabled"])
+            self.assertEqual(dto_a["sfx_volume_pct"], 55)
+
+            job_a = mock_enq.call_args[0][0][0]
+            self.assertEqual(job_a.media.bgm_volume_pct, 35)
+            self.assertTrue(job_a.media.bgm_enabled)
+            self.assertEqual(job_a.media.sfx_volume_pct, 55)
+            self.assertTrue(job_a.media.sfx_enabled)
+
+            # Explicit 0% must mute rather than falling back to defaults!
+            resp_b = await self.client.post(
+                "/api/generate",
+                json={
+                    "urls": ["https://www.threads.com/@b/post/P2"],
+                    "bgm_volume_pct": 0,
+                    "sfx_volume_pct": 0,
+                },
+            )
+            self.assertEqual(resp_b.status, 202)
+            dto_b = (await resp_b.json())["jobs"][0]
+            self.assertFalse(dto_b["bgm_enabled"])
+            self.assertEqual(dto_b["bgm_volume_pct"], 0)
+            self.assertFalse(dto_b["sfx_enabled"])
+            self.assertEqual(dto_b["sfx_volume_pct"], 0)
+
+            # Job A's media snapshot & AppSettings.media remain completely isolated
+            self.assertEqual(job_a.media.bgm_volume_pct, 35)
+            self.assertEqual(self.settings.media.bgm_volume_pct, 20)
+
+    async def test_settings_crud_voices_preview_and_clone_upload(self) -> None:
+        import json as _json
+        import wave
+        from unittest.mock import patch
+
+        # 1. GET /api/settings masks Gemini key and reports folder counts
+        r_get = await self.client.get("/api/settings")
+        self.assertEqual(r_get.status, 200)
+        s_data = await r_get.json()
+        self.assertTrue(s_data["ai"]["has_gemini_api_key"])
+        self.assertEqual(s_data["ai"]["gemini_api_key_masked"], "••••9876")
+        self.assertNotIn("AIzaTestInitialKey9876", _json.dumps(s_data))
+        self.assertEqual(s_data["media"]["stats"]["bg_video"]["count"], 1)
+        self.assertEqual(s_data["media"]["stats"]["bgm"]["count"], 1)
+        self.assertEqual(s_data["media"]["stats"]["sfx"]["count"], 2)
+        self.assertNotIn("sub_fit", s_data["media"])
+        self.assertIn("hw_platform", s_data["performance"])
+        self.assertIn("hw_encoder_codec", s_data["performance"])
+
+        # 2. PUT /api/settings validates bad payloads & VieNeu availability
+        bad_voices = await self.client.put(
+            "/api/settings",
+            json={"voice": {"selected_voices": []}},
+        )
+        self.assertEqual(bad_voices.status, 400)
+
+        bad_mode = await self.client.put(
+            "/api/settings",
+            json={"voice": {"voice_assign_mode": "round_robin"}},
+        )
+        self.assertEqual(bad_mode.status, 400)
+
+        with patch("threadstudio.web.settings_service.TTSRouter.vieneu_installed", return_value=False):
+            only_vieneu = await self.client.put(
+                "/api/settings",
+                json={"voice": {"selected_voices": ["vieneu:Ngọc Huyền"], "vieneu_endpoint": ""}},
+            )
+            self.assertEqual(only_vieneu.status, 400)
+
+            mixed_vieneu = await self.client.put(
+                "/api/settings",
+                json={
+                    "voice": {
+                        "selected_voices": ["capcut:BV421_vivn_streaming", "vieneu:Ngọc Huyền"],
+                        "vieneu_endpoint": "",
+                    }
+                },
+            )
+            self.assertEqual(mixed_vieneu.status, 200)
+            self.assertEqual(
+                (await mixed_vieneu.json())["voice"]["selected_voices"],
+                ["capcut:BV421_vivn_streaming"],
+            )
+
+        # 3. PUT /api/settings persists changes, mutates live AppSettings, and rebuilds semaphores
+        r_put = await self.client.put(
+            "/api/settings",
+            json={
+                "ai": {"gemini_api_key": "AIzaUpdatedKey5432", "gemini_model": "gemini-3-flash-preview"},
+                "voice": {
+                    "selected_voices": ["edge:vi-VN-NamMinhNeural", "vieneu:Ngọc Huyền"],
+                    "voice_assign_mode": "single",
+                    "voice_speed": 1.15,
+                    "vieneu_endpoint": "http://127.0.0.1:8000",
+                    "vieneu_clone_ref_text": "Xin chào mọi người",
+                },
+                "media": {
+                    "bgm_volume_pct": 15,
+                    "sfx_volume_pct": 45,
+                },
+                "performance": {
+                    "max_scrape_workers": 3,
+                    "max_tts_workers": 6,
+                    "prefer_nvenc": False,
+                },
+            },
+        )
+        self.assertEqual(r_put.status, 200)
+        updated = await r_put.json()
+        self.assertEqual(updated["ai"]["gemini_api_key_masked"], "••••5432")
+        self.assertEqual(updated["ai"]["gemini_model"], "gemini-3-flash-preview")
+        self.assertEqual(updated["voice"]["voice_assign_mode"], "single")
+        self.assertEqual(updated["voice"]["voice_speed"], 1.15)
+        self.assertTrue(updated["voice"]["vieneu_available"])
+        self.assertIn("vieneu:Ngọc Huyền", updated["voice"]["selected_voices"])
+        self.assertTrue(updated["media"]["sfx_enabled"])
+        self.assertEqual(updated["media"]["sfx_volume_pct"], 45)
+        self.assertEqual(self.settings.max_scrape_workers, 3)
+        self.assertEqual(self.gen_manager._pipeline._scrape_sem._value, 3)
+        self.assertEqual(self.gen_manager._pipeline._tts_sem._value, 6)
+
+        # Verify persisted to settings.json on disk
+        reloaded = AppSettings.load(self.settings_path)
+        self.assertEqual(reloaded.gemini_api_key, "AIzaUpdatedKey5432")
+        self.assertEqual(reloaded.voice_assign_mode, "single")
+        self.assertEqual(reloaded.vieneu_endpoint, "http://127.0.0.1:8000")
+
+        # 4. Upload clone reference sample (bad extension rejected, valid .wav saved)
+        bad_form = FormData()
+        bad_form.add_field("file", b"bad", filename="virus.exe", content_type="application/octet-stream")
+        r_bad_up = await self.client.post("/api/settings/clone-sample", data=bad_form)
+        self.assertEqual(r_bad_up.status, 400)
+
+        good_form = FormData()
+        good_form.add_field("file", b"RIFF0000WAVEfmt ", filename="my voice.wav", content_type="audio/wav")
+        r_good_up = await self.client.post("/api/settings/clone-sample", data=good_form)
+        self.assertEqual(r_good_up.status, 201)
+        up_json = await r_good_up.json()
+        self.assertTrue(Path(up_json["sample"]["path"]).is_file())
+        self.assertEqual(self.settings.vieneu_clone_ref_audio, up_json["sample"]["path"])
+
+        # 5. Clear Gemini key
+        r_clr = await self.client.put("/api/settings", json={"ai": {"clear_gemini_api_key": True}})
+        self.assertEqual(r_clr.status, 200)
+        self.assertEqual(self.settings.gemini_api_key, "")
+
+        # 6. Voices catalog & audition preview smart cache (hit on repeat, miss when text changes)
+        r_voices = await self.client.get("/api/voices")
+        self.assertEqual(r_voices.status, 200)
+        v_list = (await r_voices.json())["voices"]
+        self.assertTrue(any(v["full_id"] == "edge:vi-VN-HoaiMyNeural" for v in v_list))
+
+        synth_calls: list[tuple[str, str]] = []
+
+        def fake_synth(txt, vid, out_wav, **_kwargs):
+            synth_calls.append((vid, txt))
+            out_wav.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(out_wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(b"\x01\x00\x01\x00" * 4410)
+            return 0.1
+
+        with patch("threadstudio.web.settings_service.TTSRouter.synthesize_single", side_effect=fake_synth):
+            r_prev1 = await self.client.post(
+                "/api/voices/preview",
+                json={"text": "Xin chào test 1", "voice_id": "edge:vi-VN-HoaiMyNeural", "speed": 1.2},
+            )
+            self.assertEqual(r_prev1.status, 200)
+            self.assertEqual(r_prev1.headers.get("X-Preview-Cache"), "miss")
+            wav_bytes = await r_prev1.read()
+            self.assertTrue(wav_bytes.startswith(b"RIFF"))
+
+            # Same voice + same text + same speed -> cache hit, zero synthesize_single call!
+            r_prev2 = await self.client.post(
+                "/api/voices/preview",
+                json={"text": "Xin chào test 1", "voice_id": "edge:vi-VN-HoaiMyNeural", "speed": 1.2},
+            )
+            self.assertEqual(r_prev2.status, 200)
+            self.assertEqual(r_prev2.headers.get("X-Preview-Cache"), "hit")
+            self.assertEqual(len(synth_calls), 1)
+
+            # Changed text -> cache miss, regenerates!
+            r_prev3 = await self.client.post(
+                "/api/voices/preview",
+                json={"text": "Câu thoại đã đổi mới", "voice_id": "edge:vi-VN-HoaiMyNeural", "speed": 1.2},
+            )
+            self.assertEqual(r_prev3.status, 200)
+            self.assertEqual(r_prev3.headers.get("X-Preview-Cache"), "miss")
+            self.assertEqual(len(synth_calls), 2)
+
+    def test_hardware_encoder_resolution_for_darwin_and_windows(self) -> None:
+        from unittest.mock import patch
+        from threadstudio.render.ffmpeg_compositor import detect_hardware_encoder, resolve_video_encoder_args
+
+        with (
+            patch("threadstudio.render.ffmpeg_compositor.platform.system", return_value="Darwin"),
+            patch("threadstudio.render.ffmpeg_compositor.videotoolbox_available", return_value=True),
+        ):
+            info_mac = detect_hardware_encoder()
+            self.assertEqual(info_mac["platform"], "darwin")
+            self.assertEqual(info_mac["codec"], "h264_videotoolbox")
+            self.assertEqual(resolve_video_encoder_args(True)[1], "h264_videotoolbox")
+            self.assertEqual(resolve_video_encoder_args(False)[1], "libx264")
+
+        with (
+            patch("threadstudio.render.ffmpeg_compositor.platform.system", return_value="Windows"),
+            patch("threadstudio.render.ffmpeg_compositor.nvenc_available", return_value=True),
+        ):
+            info_win = detect_hardware_encoder()
+            self.assertEqual(info_win["platform"], "windows")
+            self.assertEqual(info_win["codec"], "h264_nvenc")
+            self.assertEqual(resolve_video_encoder_args(True)[1], "h264_nvenc")
+            self.assertEqual(resolve_video_encoder_args(False)[1], "libx264")
 
 
 if __name__ == "__main__":

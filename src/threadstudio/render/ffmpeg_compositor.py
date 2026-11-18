@@ -5,9 +5,10 @@ from functools import lru_cache
 import json
 import math
 from pathlib import Path
+import platform
 import random
 import subprocess
-from typing import Callable
+from typing import Any, Callable
 import wave
 
 import numpy as np
@@ -77,6 +78,8 @@ def _run_interruptible_ffmpeg(
 @lru_cache(maxsize=1)
 def nvenc_available() -> bool:
     """Test whether h264_nvenc actually initializes on an NVIDIA GPU."""
+    if platform.system() == "Darwin":
+        return False
     cmd = [
         get_ffmpeg_cmd(), "-v", "error",
         "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
@@ -87,6 +90,54 @@ def nvenc_available() -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+@lru_cache(maxsize=1)
+def videotoolbox_available() -> bool:
+    """Test whether Apple VideoToolbox hardware H.264 encoder is usable on macOS."""
+    if platform.system() != "Darwin":
+        return False
+    cmd = [
+        get_ffmpeg_cmd(), "-v", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+        "-c:v", "h264_videotoolbox", "-b:v", "2M", "-pix_fmt", "yuv420p", "-f", "null", "-",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=8)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def detect_hardware_encoder() -> dict[str, Any]:
+    """Describe the active OS hardware H.264 encoder capability for UI & compositor."""
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        avail = videotoolbox_available()
+        return {
+            "platform": "darwin",
+            "codec": "h264_videotoolbox" if avail else "libx264",
+            "available": avail,
+            "label": "Apple VideoToolbox (h264_videotoolbox)",
+        }
+    os_tag = "windows" if sys_name == "windows" else "linux"
+    avail = nvenc_available()
+    return {
+        "platform": os_tag,
+        "codec": "h264_nvenc" if avail else "libx264",
+        "available": avail,
+        "label": "NVIDIA NVENC (h264_nvenc)",
+    }
+
+
+def resolve_video_encoder_args(prefer_hw_accel: bool) -> list[str]:
+    """Pick FFmpeg H.264 encoder flags matching OS hardware acceleration support."""
+    if prefer_hw_accel:
+        if platform.system() == "Darwin" and videotoolbox_available():
+            return ["-c:v", "h264_videotoolbox", "-q:v", "65", "-profile:v", "high", "-pix_fmt", "yuv420p"]
+        if platform.system() != "Darwin" and nvenc_available():
+            return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-b:v", "0"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
 
 
 def probe_duration(media_path: Path) -> float:
@@ -498,12 +549,7 @@ def _run_ffmpeg_compositor(
         canvas_h=CANVAS_H,
     )
 
-    use_gpu = prefer_nvenc and nvenc_available()
-    vcodec = (
-        ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-b:v", "0"]
-        if use_gpu
-        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
-    )
+    vcodec = resolve_video_encoder_args(prefer_nvenc)
 
     cmd = [
         get_ffmpeg_cmd(), "-y",

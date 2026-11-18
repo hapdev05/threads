@@ -2,6 +2,7 @@ import type {
   AccountSettingsDTO,
   BrowserProfileDTO,
   CreateProfilePayload,
+  GeminiTestResultDTO,
   GeneratedMetadataDTO,
   GeneratedVideoItem,
   GenerateMetadataPayload,
@@ -18,6 +19,9 @@ import type {
   StartScanPayload,
   StoredThumbnail,
   StoredVideo,
+  StudioSettingsDTO,
+  StudioSettingsUpdatePayload,
+  VoicesCatalogDTO,
 } from "../types/api";
 
 export class ApiRequestError extends Error {
@@ -223,6 +227,19 @@ export async function fetchGeneratedVideos(): Promise<GeneratedVideoItem[]> {
   return data.videos;
 }
 
+export async function deleteGeneratedVideo(videoRelPath: string): Promise<{
+  ok: boolean;
+  video_rel_path: string;
+  deleted_project_dir: string;
+  deleted_job_id: string;
+}> {
+  const res = await fetch(
+    `/api/generated-videos?video_rel_path=${encodeURIComponent(videoRelPath)}`,
+    { method: "DELETE" }
+  );
+  return parseJson(res);
+}
+
 export async function updateGeneratedVideoThumbnail(
   videoRelPath: string,
   thumbnailId: string | null
@@ -414,4 +431,84 @@ export async function startChannelScan(
   });
   const data = await parseJson<{ scan: ScanStateDTO }>(res);
   return data.scan;
+}
+
+// --- Studio Settings, Voices Catalog & Clone Sample APIs ---
+
+export async function fetchStudioSettings(): Promise<StudioSettingsDTO> {
+  const res = await fetch("/api/settings");
+  return parseJson<StudioSettingsDTO>(res);
+}
+
+export async function updateStudioSettings(
+  payload: StudioSettingsUpdatePayload
+): Promise<StudioSettingsDTO> {
+  const res = await fetch("/api/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJson<StudioSettingsDTO>(res);
+}
+
+export async function testGeminiConnection(payload?: {
+  api_key?: string;
+  model?: string;
+}): Promise<GeminiTestResultDTO> {
+  const res = await fetch("/api/settings/test-gemini", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  return parseJson<GeminiTestResultDTO>(res);
+}
+
+export async function uploadCloneSample(file: File): Promise<{
+  path: string;
+  filename: string;
+  size_bytes: number;
+}> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/settings/clone-sample", {
+    method: "POST",
+    body: form,
+  });
+  const data = await parseJson<{ sample: { path: string; filename: string; size_bytes: number } }>(
+    res
+  );
+  return data.sample;
+}
+
+export async function fetchVoices(): Promise<VoicesCatalogDTO> {
+  const res = await fetch("/api/voices");
+  return parseJson<VoicesCatalogDTO>(res);
+}
+
+export async function previewVoiceAudio(
+  payload: {
+    text: string;
+    voice_id: string;
+    speed?: number;
+  },
+  signal?: AbortSignal
+): Promise<string> {
+  const res = await fetch("/api/voices/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errData = (await res.json()) as { error?: string };
+      if (errData?.error) msg = errData.error;
+    } catch {
+      // Ignore parse error
+    }
+    throw new ApiRequestError(msg, res.status);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }

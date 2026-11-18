@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Clapperboard, Film, Moon, Send, Sun, Users, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Clapperboard,
+  Film,
+  Moon,
+  Send,
+  Settings,
+  Sun,
+  Users,
+  X,
+} from "lucide-react";
 import {
   approveGenerateJob,
   batchGenerateJobs,
   cancelGenerateJob,
+  deleteGeneratedVideo,
   deleteGenerateJob,
   fetchChannels,
   fetchGeneratedVideos,
@@ -11,6 +22,7 @@ import {
   fetchJobs,
   fetchOutputs,
   fetchOutputThumbnails,
+  fetchStudioSettings,
   pauseGenerateJob,
   resumeGenerateJob,
   retryPublishJob,
@@ -22,6 +34,7 @@ import { ChannelSelector } from "./components/ChannelSelector";
 import { JobQueuePanel } from "./components/JobQueuePanel";
 import { MetadataForm } from "./components/MetadataForm";
 import { ScriptReviewModal } from "./components/ScriptReviewModal";
+import { SettingsPage } from "./components/SettingsPage";
 import { ThreadsGeneratorPage } from "./components/ThreadsGeneratorPage";
 import { VideoPicker } from "./components/VideoPicker";
 import type {
@@ -36,6 +49,7 @@ import type {
   SocialChannel,
   StoredThumbnail,
   StoredVideo,
+  StudioSettingsDTO,
 } from "./types/api";
 
 const PRESETS_STORAGE_KEY = "ts_web_metadata_presets_v1";
@@ -51,7 +65,11 @@ function loadPresets(): MetadataPreset[] {
 }
 
 export function App() {
-  const [activePage, setActivePage] = useState<"generate" | "publish" | "accounts">("generate");
+  const [activePage, setActivePage] = useState<"generate" | "publish" | "accounts" | "settings">(
+    "generate"
+  );
+  const [studioSettings, setStudioSettings] = useState<StudioSettingsDTO | null>(null);
+  const [settingsSavedEpoch, setSettingsSavedEpoch] = useState(0);
   const [theme, setTheme] = useState<"dark" | "light">(
     () => (localStorage.getItem(THEME_STORAGE_KEY) as "dark" | "light") || "dark"
   );
@@ -154,6 +172,7 @@ export function App() {
     void loadGeneratedVideos();
     void fetchJobs().then(setJobs).catch(() => {});
     void fetchGenerateJobs().then(setGenJobs).catch(() => {});
+    void fetchStudioSettings().then(setStudioSettings).catch(() => {});
   }, [loadChannels, loadOutputs, loadGeneratedVideos]);
 
   useEffect(() => {
@@ -459,6 +478,20 @@ export function App() {
     setActivePage("publish");
   };
 
+  const handleDeleteGeneratedVideo = async (item: GeneratedVideoItem) => {
+    const res = await deleteGeneratedVideo(item.video_rel_path);
+    setGeneratedVideos((prev) => prev.filter((v) => v.video_rel_path !== item.video_rel_path));
+    if (res.deleted_job_id) {
+      setGenJobs((prev) => prev.filter((g) => g.job_id !== res.deleted_job_id));
+    }
+    if (selectedVideo?.source_type === "output" && selectedVideo.source_id === item.video_rel_path) {
+      setSelectedVideo(null);
+      setAvailableThumbnails([]);
+      setThumbnail(null);
+    }
+    void loadOutputs();
+  };
+
   const videoPreviewUrl =
     selectedVideo?.source_type === "upload" && localVideoPreviewUrl
       ? localVideoPreviewUrl
@@ -485,6 +518,7 @@ export function App() {
         .map((ch) => ch.platform_label || ch.platform)
     )
   );
+  const isFullWidthPage = activePage === "accounts" || activePage === "settings";
 
   return (
     <div className="app-shell">
@@ -526,6 +560,14 @@ export function App() {
             Tài Khoản &amp; Profile
             {channels.length > 0 && <span className="nav-badge">{channels.length}</span>}
           </button>
+          <button
+            type="button"
+            className={`nav-tab ${activePage === "settings" ? "active" : ""}`}
+            onClick={() => setActivePage("settings")}
+          >
+            <Settings size={15} />
+            Cài Đặt Studio
+          </button>
         </nav>
 
         <div className="topbar-actions">
@@ -550,7 +592,7 @@ export function App() {
         </div>
       </header>
 
-      <main className={`workspace ${activePage === "accounts" ? "workspace-full" : ""}`}>
+      <main className={`workspace ${isFullWidthPage ? "workspace-full" : ""}`}>
         {activePage === "accounts" ? (
           <AccountsPage
             channels={channels}
@@ -564,9 +606,26 @@ export function App() {
               setActivePage("publish");
             }}
           />
+        ) : activePage === "settings" ? (
+          <SettingsPage
+            initialSettings={studioSettings}
+            onSettingsSaved={(next) => {
+              setStudioSettings(next);
+              try {
+                localStorage.removeItem("ts_web_audio_mix_v1");
+                localStorage.removeItem("ts_web_voice_speed_v1");
+              } catch {
+                // Ignore
+              }
+              setSettingsSavedEpoch((n) => n + 1);
+              void loadOutputs();
+            }}
+          />
         ) : activePage === "generate" ? (
           <ThreadsGeneratorPage
             generatedVideos={generatedVideos}
+            studioSettings={studioSettings}
+            settingsSavedEpoch={settingsSavedEpoch}
             onJobsCreated={(created) =>
               setGenJobs((prev) => {
                 const ids = new Set(created.map((c) => c.job_id));
@@ -575,6 +634,8 @@ export function App() {
             }
             onRefreshVideos={() => void loadGeneratedVideos()}
             onSelectForPublish={handleSelectGeneratedForPublish}
+            onDeleteVideo={handleDeleteGeneratedVideo}
+            onOpenSettings={() => setActivePage("settings")}
           />
         ) : (
           <div className="col-stack">
@@ -653,7 +714,7 @@ export function App() {
           </div>
         )}
 
-        {activePage !== "accounts" && (
+        {!isFullWidthPage && (
           <JobQueuePanel
             jobs={jobs}
             genJobs={genJobs}

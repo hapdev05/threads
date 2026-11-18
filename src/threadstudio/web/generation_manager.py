@@ -1,9 +1,11 @@
 """Headless Threads-to-Video generation manager, lifecycle controls, and sidecar JSON catalog."""
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 import json
 from pathlib import Path
+import shutil
 import threading
 from typing import Any, Callable
 import urllib.parse
@@ -68,6 +70,11 @@ def _serialize_video_job(job: VideoJob, output_root: Path) -> dict[str, Any]:
         "comment_mode": job.comment_mode,
         "max_comments": job.max_comments,
         "voice_speed": job.voice_speed,
+        "voice_assign_mode": job.voice_assign_mode,
+        "bgm_enabled": bool(job.media.bgm_enabled),
+        "bgm_volume_pct": int(job.media.bgm_volume_pct),
+        "sfx_enabled": bool(job.media.sfx_enabled),
+        "sfx_volume_pct": int(job.media.sfx_volume_pct),
         "total_duration_sec": round(job.total_duration_sec, 1),
         "video_rel_path": rel_mp4,
         "preview_url": f"/api/media/preview?source_type=output&source_id={rel_mp4}" if rel_mp4 else "",
@@ -94,6 +101,36 @@ def _serialize_video_job(job: VideoJob, output_root: Path) -> dict[str, Any]:
 
 def _sidecar_path_for_mp4(mp4_path: Path) -> Path:
     return mp4_path.with_suffix(".json")
+
+
+def _parse_schedule_dt(raw: str | None) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _is_future_schedule(raw: str | None) -> bool:
+    dt = _parse_schedule_dt(raw)
+    if dt is None:
+        return False
+    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+    return dt > now
+
+
+def _reconcile_sidecar_schedule(raw: dict[str, Any]) -> bool:
+    """Promote scheduled -> published once scheduled_at has elapsed. Returns True if mutated."""
+    if str(raw.get("publish_status") or "") != "scheduled":
+        return False
+    sched = str(raw.get("scheduled_at") or "").strip()
+    if not sched or not _is_future_schedule(sched):
+        raw["publish_status"] = "published"
+        raw["scheduled_at"] = ""
+        return True
+    return False
 
 
 class GenerationManager:
@@ -181,12 +218,16 @@ class GenerationManager:
             "size_bytes": mp4_path.stat().st_size,
             "duration_sec": round(job.total_duration_sec, 1),
             "publish_status": "pending",
+            "scheduled_at": "",
             "published_links": [],
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
         sidecar = _sidecar_path_for_mp4(mp4_path)
         sidecar.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return sidecar
+
+    def refresh_runtime_settings(self) -> None:
+        self._pipeline.update_concurrency()
 
     def enqueue_urls(
         self,
@@ -200,12 +241,37 @@ class GenerationManager:
         use_ai_normalizer: bool = True,
         generate_high_ctr_metadata: bool = True,
         require_review: bool = False,
+        bgm_volume_pct: int | None = None,
+        sfx_volume_pct: int | None = None,
+        bgm_enabled: bool | None = None,
+        sfx_enabled: bool | None = None,
         layout_dict: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         pipeline = self._ensure_pipeline()
 
         layout = LayoutConfig.from_dict(layout_dict or self.settings.layout.to_dict())
         layout.hide_username = bool(hide_username)
+        if layout_dict is None or "sub_fit" not in layout_dict:
+            layout.sub_fit = self.settings.layout.sub_fit
+
+        base_media = copy.deepcopy(self.settings.media)
+        if bgm_volume_pct is not None:
+            clamped_bgm = max(0, min(100, int(bgm_volume_pct)))
+            base_media.bgm_volume_pct = clamped_bgm
+            base_media.bgm_enabled = (
+                (clamped_bgm > 0) if bgm_enabled is None else (bool(bgm_enabled) and clamped_bgm > 0)
+            )
+        elif bgm_enabled is not None:
+            base_media.bgm_enabled = bool(bgm_enabled)
+
+        if sfx_volume_pct is not None:
+            clamped_sfx = max(0, min(100, int(sfx_volume_pct)))
+            base_media.sfx_volume_pct = clamped_sfx
+            base_media.sfx_enabled = (
+                (clamped_sfx > 0) if sfx_enabled is None else (bool(sfx_enabled) and clamped_sfx > 0)
+            )
+        elif sfx_enabled is not None:
+            base_media.sfx_enabled = bool(sfx_enabled)
 
         jobs: list[VideoJob] = []
         for url in urls:
@@ -223,8 +289,8 @@ class GenerationManager:
                 voice_speed=max(0.7, min(1.8, float(voice_speed))),
                 voice_assign_mode=self.settings.voice_assign_mode,
                 selected_voices=list(self.settings.selected_voices),
-                layout=layout,
-                media=self.settings.media,
+                layout=copy.deepcopy(layout),
+                media=copy.deepcopy(base_media),
             )
             job.init_pipeline_steps()
             job.append_log(f"Đã thêm vào hàng đợi tạo video: {cleaned}")
@@ -450,9 +516,19 @@ class GenerationManager:
                 raw = json.loads(json_path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict) or "video_rel_path" not in raw:
                     continue
+                if str(raw.get("publish_status") or "") == "scheduled":
+                    with self._lock:
+                        fresh = json.loads(json_path.read_text(encoding="utf-8"))
+                        if isinstance(fresh, dict) and _reconcile_sidecar_schedule(fresh):
+                            json_path.write_text(json.dumps(fresh, ensure_ascii=False, indent=2), encoding="utf-8")
+                            raw = fresh
+                        elif isinstance(fresh, dict):
+                            raw = fresh
                 rel = mp4_path.resolve().relative_to(output_root).as_posix()
                 stat = mp4_path.stat()
                 selected_thumb_id, thumb_url = self._resolve_cover_thumbnail(rel, raw)
+                pub_status = str(raw.get("publish_status") or "pending")
+                sched_at = str(raw.get("scheduled_at") or "").strip() if pub_status == "scheduled" else ""
                 items.append(
                     (
                         stat.st_mtime,
@@ -466,7 +542,8 @@ class GenerationManager:
                             "filename": mp4_path.name,
                             "size_bytes": stat.st_size,
                             "duration_sec": float(raw.get("duration_sec") or 0.0),
-                            "publish_status": str(raw.get("publish_status") or "pending"),
+                            "publish_status": pub_status,
+                            "scheduled_at": sched_at,
                             "published_links": [str(u) for u in (raw.get("published_links") or [])],
                             "created_at": str(raw.get("created_at") or ""),
                             "preview_url": f"/api/media/preview?source_type=output&source_id={rel}",
@@ -480,6 +557,34 @@ class GenerationManager:
 
         items.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in items[:limit]]
+
+    def reconcile_scheduled_videos(self) -> bool:
+        """Promote any due scheduled videos to published and broadcast SSE if changed."""
+        output_root = self.settings.resolved_output_root().resolve()
+        if not output_root.exists():
+            return False
+
+        changed = False
+        for json_path in output_root.rglob("*.json"):
+            if json_path.name in _INTERNAL_DIAGNOSTIC_JSONS:
+                continue
+            mp4_path = json_path.with_suffix(".mp4")
+            if not mp4_path.is_file():
+                continue
+            try:
+                with self._lock:
+                    raw = json.loads(json_path.read_text(encoding="utf-8"))
+                    if not isinstance(raw, dict) or "video_rel_path" not in raw:
+                        continue
+                    if _reconcile_sidecar_schedule(raw):
+                        json_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+                        changed = True
+            except Exception:
+                continue
+
+        if changed:
+            self._emit("generated_videos_updated", {"videos": self.list_generated_videos()})
+        return changed
 
     def update_sidecar_selected_thumbnail(
         self,
@@ -517,8 +622,10 @@ class GenerationManager:
         status: str,
         links: list[str] | None = None,
         selected_thumbnail_id: str | None = None,
+        scheduled_at: str | None = None,
+        restore_on_fail: bool = False,
     ) -> None:
-        """Update publish_status (and optionally selected_thumbnail_id) in the sidecar JSON."""
+        """Update publish_status, scheduled_at, and selected_thumbnail_id in the sidecar JSON."""
         output_root = self.settings.resolved_output_root().resolve()
         mp4_path = (output_root / video_rel_path).resolve()
         if not mp4_path.is_relative_to(output_root) or not mp4_path.is_file():
@@ -531,7 +638,41 @@ class GenerationManager:
                 raw = json.loads(sidecar.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     return
-                raw["publish_status"] = status
+
+                prev_status = str(raw.get("publish_status") or "pending")
+                prev_sched = str(raw.get("scheduled_at") or "").strip()
+
+                if status == "publishing":
+                    if prev_status != "publishing":
+                        raw["_pre_publish_status"] = prev_status
+                        raw["_pre_scheduled_at"] = prev_sched
+                    raw["publish_status"] = "publishing"
+                elif restore_on_fail:
+                    restored = str(raw.pop("_pre_publish_status", None) or "pending")
+                    restored_sched = str(raw.pop("_pre_scheduled_at", None) or "")
+                    if restored == "publishing":
+                        restored = "pending"
+                    raw["publish_status"] = restored
+                    raw["scheduled_at"] = restored_sched if restored == "scheduled" else ""
+                    _reconcile_sidecar_schedule(raw)
+                else:
+                    saved_pre = str(raw.pop("_pre_publish_status", None) or "")
+                    raw.pop("_pre_scheduled_at", None)
+                    if status == "scheduled":
+                        sched_str = (scheduled_at or "").strip()
+                        if saved_pre == "published" or not _is_future_schedule(sched_str):
+                            raw["publish_status"] = "published"
+                            raw["scheduled_at"] = ""
+                        else:
+                            raw["publish_status"] = "scheduled"
+                            raw["scheduled_at"] = sched_str
+                    elif status == "published":
+                        raw["publish_status"] = "published"
+                        raw["scheduled_at"] = ""
+                    else:
+                        raw["publish_status"] = status
+                        raw["scheduled_at"] = ""
+
                 if selected_thumbnail_id is not None:
                     raw["selected_thumbnail_id"] = selected_thumbnail_id.strip()
                 if links:
@@ -544,3 +685,67 @@ class GenerationManager:
             except Exception:
                 return
         self._emit("generated_videos_updated", {"videos": self.list_generated_videos()})
+
+    def delete_generated_video(self, video_rel_path: str) -> dict[str, Any]:
+        """Safely delete a generated video, its project directory (1st-level under output/), and queue job."""
+        clean_rel = (video_rel_path or "").strip()
+        if not clean_rel:
+            raise ValueError("Thiếu đường dẫn video cần xóa.")
+
+        output_root = self.settings.resolved_output_root().resolve()
+        mp4_path = (output_root / clean_rel).resolve()
+        if not mp4_path.is_relative_to(output_root) or mp4_path == output_root:
+            raise FileNotFoundError("Đường dẫn video không hợp lệ.")
+
+        sidecar = _sidecar_path_for_mp4(mp4_path)
+        if not mp4_path.is_file() and not sidecar.is_file():
+            raise FileNotFoundError("Không tìm thấy video hoặc file dự án cần xóa.")
+
+        rel = mp4_path.relative_to(output_root).as_posix()
+        job_id = ""
+        if sidecar.is_file():
+            try:
+                raw = json.loads(sidecar.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    job_id = str(raw.get("job_id") or "").strip()
+            except Exception:
+                pass
+
+        # Locate matching pipeline job even if sidecar lacked job_id
+        if not job_id:
+            for jid, j in list(self._pipeline.jobs.items()):
+                if j.output_mp4:
+                    try:
+                        if Path(j.output_mp4).resolve() == mp4_path:
+                            job_id = jid
+                            break
+                    except Exception:
+                        continue
+
+        if job_id and job_id in self._pipeline.jobs:
+            job_obj = self._pipeline.jobs[job_id]
+            if job_obj.stage in ACTIVE_STAGES:
+                raise RuntimeError("Video này đang trong quá trình tạo, hãy tạm dừng hoặc hủy job trước khi xóa.")
+
+        project_dir = mp4_path.parent.resolve()
+        deleted_project_dir = ""
+        with self._lock:
+            if project_dir != output_root and project_dir.parent == output_root and project_dir.is_dir():
+                shutil.rmtree(project_dir)
+                deleted_project_dir = project_dir.name
+            else:
+                mp4_path.unlink(missing_ok=True)
+                sidecar.unlink(missing_ok=True)
+
+        deleted_job_id = ""
+        if job_id and self._pipeline.delete_job(job_id):
+            deleted_job_id = job_id
+            self._emit("gen_job_deleted", {"job_id": job_id})
+
+        self._emit("generated_videos_updated", {"videos": self.list_generated_videos()})
+        return {
+            "ok": True,
+            "video_rel_path": rel,
+            "deleted_project_dir": deleted_project_dir,
+            "deleted_job_id": deleted_job_id,
+        }

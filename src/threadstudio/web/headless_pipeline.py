@@ -20,7 +20,7 @@ from ..core.models import JobStage, VideoJob
 from ..render.ffmpeg_compositor import RenderAbortedError, compose_final_video
 from ..scrapers.threads_scraper import parse_manual_script, scrape_threads_url
 from ..tts.router import TTSAbortedError, TTSRouter, format_tts_error, wav_duration_sec
-from .card_renderer_pil import render_cards_for_job_pil
+from .card_renderer_skia import render_cards_for_job_skia
 
 logger = logging.getLogger("threadstudio.web")
 
@@ -73,6 +73,14 @@ class HeadlessPipelineManager:
         self._render_sem = threading.Semaphore(max(1, self.settings.max_render_workers))
 
         self._load_persisted_jobs()
+
+    def update_concurrency(self) -> None:
+        """Rebuild stage semaphores live after runtime settings changes."""
+        with self._lock:
+            self._scrape_sem = threading.Semaphore(max(1, self.settings.max_scrape_workers))
+            self._ai_sem = threading.Semaphore(max(1, self.settings.max_ai_workers))
+            self._tts_sem = threading.Semaphore(max(1, self.settings.max_tts_workers))
+            self._render_sem = threading.Semaphore(max(1, self.settings.max_render_workers))
 
     # ---- Persistence & Subprocess Lifecycle ----
 
@@ -524,7 +532,7 @@ class HeadlessPipelineManager:
                     router = self._make_tts_router()
                     router.assign_voices(job.segments, job.selected_voices, job.voice_assign_mode)
                     job.ensure_root_first()
-                    render_cards_for_job_pil(job.segments, job.layout, out_dir / "cards")
+                    render_cards_for_job_skia(job.segments, job.layout, out_dir / "cards")
                     self._emit_job_changed(job_id, persist=True)
 
             # =========================================================
@@ -660,7 +668,7 @@ class HeadlessPipelineManager:
                     router = self._make_tts_router()
                     router.assign_voices(job.segments, job.selected_voices, job.voice_assign_mode)
                     job.ensure_root_first()
-                    render_cards_for_job_pil(job.segments, job.layout, out_dir / "styled-cards")
+                    render_cards_for_job_skia(job.segments, job.layout, out_dir / "styled-cards")
 
                     def _on_tts_progress(done_n: int, total_n: int) -> None:
                         if not self._is_token_current(job_id, token):
@@ -701,7 +709,11 @@ class HeadlessPipelineManager:
                 job.progress_pct = max(job.progress_pct, 84.0)
                 job.status_detail = "Đang ghép video 1080x1920 & trộn âm thanh..."
                 job.update_step("render", "running", "Khởi tạo FFmpeg...")
-                job.append_log("Bắt đầu ghép video 1080x1920 & trộn âm thanh đa kênh...")
+                bgm_pct = job.media.bgm_volume_pct if job.media.bgm_enabled else 0
+                sfx_pct = job.media.sfx_volume_pct if job.media.sfx_enabled else 0
+                job.append_log(
+                    f"Bắt đầu ghép video 1080x1920 & trộn âm thanh đa kênh (BGM: {bgm_pct}% · SFX: {sfx_pct}%)..."
+                )
                 self._emit_job_changed(job_id)
 
                 def _on_render_progress(msg: str, pct: float) -> None:

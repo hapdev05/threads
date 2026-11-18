@@ -30,9 +30,10 @@ Tài liệu này mô tả thiết kế kỹ thuật hoàn chỉnh cho **Threads 
    - **Lưu trữ bền vững cả 2 hàng đợi:** Lịch sử đăng bài lưu tại `user_data/web_jobs.json`, và hàng đợi tạo video lưu tại `user_data/web_gen_jobs.json`. Nếu khởi động lại server khi đang chạy dở lô lớn, các job đang chạy tự động chuyển sang trạng thái **`paused` (`Đã tạm dừng`)** giữ nguyên toàn bộ kết quả trung gian trên đĩa.
    - **Stage-Aware Checkpoint Resume:** Khi bấm **Tiếp tục (`Resume`)** hoặc **Thử lại bước lỗi (`Retry`)**, hệ thống bỏ qua mọi bước đã hoàn tất (`✓` Cào bài, Từ điển offline, Gemini AI, Metadata High CTR), tái sử dụng ngay các file `audio/*.wav` hợp lệ đã đọc xong trên đĩa (`0ms`), và chỉ thực thi nối tiếp từ đúng công đoạn bị dừng/lỗi. Hỗ trợ thêm tùy chọn **Chạy lại từ đầu (`from_scratch=true`)** khi người dùng muốn làm mới hoàn toàn.
    - **Ngắt an toàn tiến trình đang chạy (Cooperative Pause/Cancel + FFmpeg Subprocess Kill):** Bấm **Tạm dừng** hoặc **Hủy** sẽ dừng ngay vòng lặp đọc TTS và ngắt tức thì tiến trình con `ffmpeg` (`Popen.terminate()`), xóa file `.mp4` ghi dở để giải phóng CPU/GPU ngay lập tức.
-6. **Sidecar JSON & Đồng bộ Thumbnail Cover Art cho từng Video tạo ra:**
+6. **Sidecar JSON, Lịch phát hành & Đồng bộ Thumbnail Cover Art cho từng Video tạo ra:**
    - Mỗi video sinh xong tạo cặp `<slug>.mp4` + `<slug>.json` trong `output/` (cùng các file chẩn đoán nội bộ như `content.json`, `translation.json`, `ai-metadata.json`, `timeline.json`).
-   - File `<slug>.json` lưu metadata High CTR (`title`, `description`, `keywords`, `source_url`, `publish_status: "pending" | "publishing" | "published"`, `published_links`, và tùy chọn `selected_thumbnail_id`) — tự đồng bộ hai chiều khi người dùng bấm nút **Generate (Gemini)**, chọn ảnh bìa ở Page 2 hoặc khi đăng bài hoàn tất.
+   - File `<slug>.json` lưu metadata High CTR (`title`, `description`, `keywords`, `source_url`, `publish_status: "pending" | "publishing" | "scheduled" | "published"`, `scheduled_at`, `published_links`, và tùy chọn `selected_thumbnail_id`) — tự đồng bộ hai chiều khi người dùng bấm nút **Generate (Gemini)**, chọn ảnh bìa ở Page 2, lên lịch đăng hoặc khi đăng bài hoàn tất.
+   - **Tự động đối soát lịch đăng (`Scheduled -> Published`):** Nếu job đăng bài có `publish_at` ở tương lai, sidecar chuyển sang `publish_status = "scheduled"` kèm `scheduled_at`. Khi thời gian hiện tại vượt qua `scheduled_at`, cả bộ đọc on-read (`list_generated_videos`) lẫn tác vụ nền 15 giây trên server (`reconcile_scheduled_videos`) tự động nâng trạng thái sang `"published"` và đẩy sự kiện SSE cập nhật ngay lên giao diện.
 7. **Dynamic `9:16` Layout Solver & Collision-Push (`sub_auto_adjust` — Đồng bộ UI & FFmpeg):**
    - Áp dụng chung một quy tắc hình học chuẩn hóa trên khung `9:16` (`1080x1920`) giữa **Sân Khấu Kéo-Thả** (`StageCanvasEditor.tsx`) và **Bộ ghép FFmpeg** (`core/models.py` + `render/ffmpeg_compositor.py`):
      - **Ưu tiên 1 — Thẻ bình luận không vượt biên màn hình:** Giữ `(card_x_pct, card_y_pct)` làm tâm ưu tiên nhưng kẹp chặt trong lề an toàn (`left`, `right`, `top`, `bottom`). Khi gặp bài gốc có ảnh đính kèm hoặc bình luận dài chạm đỉnh màn hình, đỉnh thẻ khóa tại lề trên an toàn và phần thân mở rộng đẩy xuống dưới (nếu chiều cao tự nhiên vượt khung an toàn sẽ tự thu phóng tỷ lệ để không bao giờ tràn màn hình).
@@ -105,7 +106,7 @@ social_media_poster/
         ├── styles/app.css                    # Design tokens Dark/Light, Stepper, Gemini Bar, Stage 9:16
         ├── components/
         │   ├── ThreadsGeneratorPage.tsx      # Page 1: Dán lô link + 5 công tắc xử lý + Sân khấu + Grid
-        │   ├── StageCanvasEditor.tsx         # Sân khấu 9:16 kéo-thả Thẻ bình luận & Video phụ
+        │   ├── StageCanvasEditor.tsx         # Sân khấu Thẻ bình luận & Video phụ
         │   ├── GeneratedVideosGrid.tsx       # Grid preview video đã tạo (ẩn JSON, chuyển sang Đăng bài 1-click)
         │   ├── ScriptReviewModal.tsx         # Modal duyệt & sửa từ viết tắt trước khi xuất MP4
         │   ├── GeminiIcon.tsx                # Biểu tượng sao 4 cánh Gemini gradient dùng chung
@@ -158,7 +159,8 @@ social_media_poster/
 | `DELETE /api/generate/jobs/{id}` | Xóa thẻ job khỏi danh sách hàng đợi (giữ nguyên `.mp4` thành phẩm) | `{ ok: true, job_id }` |
 | `POST /api/generate/jobs/batch` | Thao tác hàng loạt (`retry_failed`, `pause_all`, `resume_paused`, `clear_finished`) | `{ ok: true, affected, jobs }` |
 | `POST /api/ai/generate-metadata` | Sinh/tạo lại `Title`, `Mô tả`, `Hashtags` High CTR theo kịch bản & prompt riêng | `{ metadata: GeneratedMetadataDTO }` |
-| `GET /api/generated-videos` | Quét các cặp `.mp4` + `.json` sidecar kèm `thumbnail_url` đã chọn / mặc định cho Video Grid | `{ videos: [GeneratedVideoItem] }` |
+| `GET /api/generated-videos` | Quét các cặp `.mp4` + `.json` sidecar (tự đối soát lịch quá giờ) kèm `thumbnail_url` & `scheduled_at` cho Video Grid | `{ videos: [GeneratedVideoItem] }` |
+| `DELETE /api/generated-videos` | Xóa video & toàn bộ thư mục dự án con cấp 1 (`output/threads-*/`), gỡ job liên quan khỏi hàng đợi (chặn `409` nếu đang upload) | `{ ok: true, video_rel_path, deleted_project_dir, deleted_job_id }` |
 | `PUT /api/generated-videos/thumbnail` | Lưu lựa chọn `thumbnail_id` (hoặc bỏ chọn `""`) vào sidecar `.json` của video output | `{ ok: true, selected_thumbnail_id, thumbnail_url }` |
 | `GET /api/jobs` | Danh sách lịch sử & hàng đợi job đăng bài | `{ jobs: [PublishJob] }` |
 | `POST /api/publish` | Tạo job đăng bài bất đồng bộ | `202 { job: PublishJob }` |
@@ -188,7 +190,7 @@ social_media_poster/
 
 ### 5.2. Page 1 — `Tạo Video Threads`
 - **Bố cục 2 cột trên cùng cao bằng nhau (`Equal-Height 50/50 Split`):**
-  - Card 1 (`Nhập Link Threads`) và Card 2 (`Sân Khấu 9:16 Kéo-Thả`) luôn giãn bằng chiều cao nhau trên màn hình desktop (`align-items: stretch`); vùng `<textarea>` nhập danh sách link/script tự mở rộng (`flex: 1`) lấp đầy khoảng trống còn lại, trong khi vùng điều khiển dưới sân khấu giữ `min-height` ổn định để chuyển tab không gây giật layout.
+  - Card 1 (`Nhập Link Threads`) và Card 2 (`Sân Khấu`) luôn giãn bằng chiều cao nhau trên màn hình desktop (`align-items: stretch`); vùng `<textarea>` nhập danh sách link/script tự mở rộng (`flex: 1`) lấp đầy khoảng trống còn lại, trong khi vùng điều khiển dưới sân khấu giữ `min-height` ổn định để chuyển tab không gây giật layout.
 - **Cột cấu hình & 5 Công tắc xử lý (lưu `localStorage`):**
   1. `[ ] Che tên tài khoản` *(Mặc định: Tắt)*
   2. `[x] Sửa từ viết tắt tự động (dùng từ điển offline)` *(Mặc định: Bật)*
@@ -199,9 +201,9 @@ social_media_poster/
   - Đo chiều cao thực tế của thẻ trên sân khấu bằng `ResizeObserver`, kẹp biên an toàn 4 cạnh màn hình (chạm đỉnh tự mở rộng đẩy xuống dưới).
   - Tab **Video phụ** tích hợp công tắc **`[x] Tự động tinh chỉnh`** (`sub_auto_adjust`, mặc định Bật — Kiểu 1: giữ nguyên vị trí Video phụ khi thẻ ngắn, tự động trượt xuống và dính sát dưới đáy thẻ bình luận khi thẻ mở rộng va chạm), kèm nút thử nhanh thẻ dài ngay trên sân khấu và đồng bộ 100% xuống FFmpeg khi xuất MP4.
 - **Grid `Video Đã Tạo` (`GeneratedVideosGrid`):**
-  - **Thứ tự bộ lọc:** Mặc định mở **`Đang chờ`**, tiếp theo là **`Đã đăng`**, cuối cùng là **`Tất cả`**.
+  - **Thứ tự bộ lọc:** Mặc định mở **`Đang chờ`**, tiếp theo là **`Lên lịch`** (hiển thị badge kèm giờ phát hành dự kiến, tự chuyển sang `Đã đăng` khi qua giờ), **`Đã đăng`**, cuối cùng là **`Tất cả`**.
   - **Cover Art từ Thumbnail & Click-to-Play:** Hiển thị ảnh bìa từ thumbnail đã chọn của video (hoặc mặc định lấy ảnh đầu tiên cào từ bài Threads gốc); nếu bài Threads không có ảnh nào thì fallback hiển thị thẻ `<video>` trực tiếp. Click vào card sẽ phát video (chỉ 1 trình phát hoạt động tại một thời điểm).
-  - **Overlay thông tin `absolute bottom` + Black Gradient:** Toàn bộ thông tin (`Title`, thời lượng/dung lượng, trạng thái đăng, nút `Đăng bài` 1-click & link xem bài) nằm gọn dưới đáy bên trong khung `9:16` trên nền dải gradient đen chuyển sắc mượt (`oklab`), tự động ẩn đi khi video đang phát để không che thanh điều khiển `<video controls>`.
+  - **Overlay thông tin `absolute bottom` + Black Gradient & Xóa dự án an toàn:** Toàn bộ thông tin (`Title`, thời lượng/dung lượng, giờ lên lịch/trạng thái đăng, nút `Đăng bài` 1-click & link xem bài) nằm gọn dưới đáy bên trong khung `9:16` trên nền dải gradient đen chuyển sắc mượt (`oklab`), tự động ẩn đi khi video đang phát để không che thanh điều khiển `<video controls>`. Góc trên bên phải mỗi thẻ có nút xóa (`🗑`) kèm xác nhận inline 2 bước (hỗ trợ `Shift + Click` xóa nhanh) để xóa sạch cả video lẫn thư mục dự án `output/threads-.../`.
 
 ### 5.3. Page 2 — `Đăng Video Đa Kênh`
 - **Tự động nạp Sidecar Metadata:** Chọn video từ `output/` (dù từ Grid Page 1 hay danh sách `VideoPicker`) đều tự động điền sẵn `Tiêu đề`, `Mô tả`, `Hashtags` High CTR và hàng ngang ảnh Thumbnail từ bài Threads (ảnh Post gốc ưu tiên đầu tiên).

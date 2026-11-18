@@ -205,7 +205,7 @@ export function StageCanvasEditor({ layout, onChange, onReset }: StageCanvasEdit
       <div className="card-header">
         <div className="card-title">
           <span className="step-badge">2</span>
-          Sân Khấu 9:16 Kéo-Thả
+          Sân Khấu
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <button
@@ -485,7 +485,7 @@ export function StageCanvasEditor({ layout, onChange, onReset }: StageCanvasEdit
                   />
                 </div>
               </div>
-              <div className="two-col">
+              <div className="three-col">
                 <div>
                   <label className="field-label">
                     <span>Cao %</span>
@@ -521,6 +521,24 @@ export function StageCanvasEditor({ layout, onChange, onReset }: StageCanvasEdit
                       })
                     }
                   />
+                </div>
+                <div>
+                  <label className="field-label">
+                    <span>Tỉ lệ khung</span>
+                  </label>
+                  <select
+                    className="select"
+                    value={layout.sub_fit}
+                    onChange={(e) =>
+                      onChange({
+                        ...layout,
+                        sub_fit: e.target.value as "cover" | "contain",
+                      })
+                    }
+                  >
+                    <option value="cover">Lấp đầy (Cover)</option>
+                    <option value="contain">Vừa khít (Contain)</option>
+                  </select>
                 </div>
               </div>
             </div>

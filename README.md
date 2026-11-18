@@ -197,7 +197,7 @@ threadstudio/
 │   │   └── ffmpeg_compositor.py          # Ghép 1080x1920 MP4 một lượt (NVENC/x264 + mix 3 kênh âm thanh)
 │   └── ui/
 │       ├── main_window.py                # Giao diện chính 5 phân khu + CommandPalette (Ctrl+K)
-│       └── widgets/stage_canvas.py       # Sân khấu 9:16 kéo-thả & phóng thu trực tiếp
+│       └── widgets/stage_canvas.py       # Sân khấu & phóng thu trực tiếp
 └── scripts/
     └── download_media_pack.py            # Script tự tải gói Meme, BGM, SFX & nền 9:16 online
 ```

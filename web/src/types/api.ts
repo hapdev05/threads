@@ -191,6 +191,11 @@ export interface GenerationJob {
   comment_mode: CommentMode;
   max_comments: number;
   voice_speed: number;
+  voice_assign_mode?: VoiceAssignMode;
+  bgm_enabled?: boolean;
+  bgm_volume_pct?: number;
+  sfx_enabled?: boolean;
+  sfx_volume_pct?: number;
   total_duration_sec: number;
   video_rel_path: string;
   preview_url: string;
@@ -212,7 +217,127 @@ export interface GeneratePayload {
   use_ai_normalizer: boolean;
   generate_high_ctr_metadata: boolean;
   require_review: boolean;
+  bgm_volume_pct: number;
+  sfx_volume_pct: number;
+  bgm_enabled?: boolean;
+  sfx_enabled?: boolean;
   layout: LayoutConfig;
+}
+
+export type VoiceAssignMode = "random" | "single";
+
+export interface VoiceOptionDTO {
+  full_id: string;
+  provider: "capcut" | "edge" | "vieneu" | string;
+  raw_voice: string;
+  display_name: string;
+  badge: string;
+}
+
+export interface VoicesCatalogDTO {
+  voices: VoiceOptionDTO[];
+  vieneu_installed: boolean;
+  vieneu_available?: boolean;
+}
+
+export interface MediaFolderStatsDTO {
+  path: string;
+  exists: boolean;
+  count: number;
+}
+
+export interface StudioSettingsDTO {
+  ai: {
+    has_gemini_api_key: boolean;
+    gemini_api_key_masked: string;
+    key_source: "settings" | "env" | "none";
+    gemini_model: string;
+    available_models: string[];
+  };
+  voice: {
+    selected_voices: string[];
+    voice_assign_mode: VoiceAssignMode;
+    voice_speed: number;
+    preview_voice_id: string;
+    vieneu_installed: boolean;
+    vieneu_available?: boolean;
+    vieneu_endpoint: string;
+    vieneu_clone_ref_audio: string;
+    vieneu_clone_ref_text: string;
+    capcut_device_json: string;
+  };
+  media: {
+    bg_video_dir: string;
+    sub_video_dir: string;
+    bgm_dir: string;
+    sfx_dir: string;
+    bgm_enabled: boolean;
+    bgm_volume_pct: number;
+    sfx_enabled: boolean;
+    sfx_volume_pct: number;
+    stats: {
+      bg_video: MediaFolderStatsDTO;
+      sub_video: MediaFolderStatsDTO;
+      bgm: MediaFolderStatsDTO;
+      sfx: MediaFolderStatsDTO;
+    };
+  };
+  performance: {
+    max_scrape_workers: number;
+    max_ai_workers: number;
+    max_tts_workers: number;
+    max_render_workers: number;
+    prefer_nvenc: boolean;
+    nvenc_available: boolean;
+    hw_platform?: "darwin" | "windows" | "linux" | string;
+    hw_encoder_codec?: string;
+    hw_encoder_available?: boolean;
+    hw_encoder_label?: string;
+    output_root: string;
+    resolved_output_root: string;
+  };
+}
+
+export interface StudioSettingsUpdatePayload {
+  ai?: {
+    gemini_api_key?: string;
+    clear_gemini_api_key?: boolean;
+    gemini_model?: string;
+  };
+  voice?: {
+    selected_voices?: string[];
+    voice_assign_mode?: VoiceAssignMode;
+    voice_speed?: number;
+    preview_voice_id?: string;
+    vieneu_endpoint?: string;
+    vieneu_clone_ref_audio?: string;
+    vieneu_clone_ref_text?: string;
+    capcut_device_json?: string;
+  };
+  media?: {
+    bg_video_dir?: string;
+    sub_video_dir?: string;
+    bgm_dir?: string;
+    sfx_dir?: string;
+    bgm_enabled?: boolean;
+    bgm_volume_pct?: number;
+    sfx_enabled?: boolean;
+    sfx_volume_pct?: number;
+  };
+  performance?: {
+    max_scrape_workers?: number;
+    max_ai_workers?: number;
+    max_tts_workers?: number;
+    max_render_workers?: number;
+    prefer_nvenc?: boolean;
+    output_root?: string;
+  };
+}
+
+export interface GeminiTestResultDTO {
+  ok: boolean;
+  model: string;
+  message: string;
 }
 
 export interface GenerateMetadataPayload {
@@ -244,7 +369,8 @@ export interface GeneratedVideoItem {
   filename: string;
   size_bytes: number;
   duration_sec: number;
-  publish_status: "pending" | "publishing" | "published";
+  publish_status: "pending" | "publishing" | "scheduled" | "published";
+  scheduled_at?: string;
   published_links: string[];
   created_at: string;
   preview_url: string;

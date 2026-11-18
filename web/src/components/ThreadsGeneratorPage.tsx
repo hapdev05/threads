@@ -1,20 +1,25 @@
 import { useEffect, useState } from "react";
-import { Play } from "lucide-react";
+import { Mic, Music, Play, RotateCcw, Settings, Volume2, VolumeX, Zap } from "lucide-react";
 import { submitGenerateJobs } from "../api/client";
 import type {
   CommentMode,
   GeneratedVideoItem,
   GenerationJob,
   LayoutConfig,
+  StudioSettingsDTO,
 } from "../types/api";
 import { GeneratedVideosGrid } from "./GeneratedVideosGrid";
 import { StageCanvasEditor } from "./StageCanvasEditor";
 
 interface ThreadsGeneratorPageProps {
   generatedVideos: GeneratedVideoItem[];
+  studioSettings?: StudioSettingsDTO | null;
+  settingsSavedEpoch?: number;
   onJobsCreated: (jobs: GenerationJob[]) => void;
   onRefreshVideos: () => void;
   onSelectForPublish: (video: GeneratedVideoItem) => void;
+  onDeleteVideo: (video: GeneratedVideoItem) => Promise<void>;
+  onOpenSettings?: () => void;
 }
 
 interface StoredGenFlags {
@@ -27,6 +32,42 @@ interface StoredGenFlags {
 
 const GEN_FLAGS_STORAGE_KEY = "ts_web_gen_flags_v1";
 const LAYOUT_STORAGE_KEY = "ts_web_layout_v1";
+const AUDIO_MIX_STORAGE_KEY = "ts_web_audio_mix_v1";
+const VOICE_SPEED_STORAGE_KEY = "ts_web_voice_speed_v1";
+
+function loadStoredVoiceSpeed(): number | null {
+  try {
+    const raw = localStorage.getItem(VOICE_SPEED_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0.7, Math.min(1.8, n));
+  } catch {
+    return null;
+  }
+}
+
+interface StoredAudioMix {
+  bgmVolumePct: number;
+  sfxVolumePct: number;
+}
+
+function loadStoredAudioMix(): StoredAudioMix | null {
+  try {
+    const raw = localStorage.getItem(AUDIO_MIX_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAudioMix>;
+    if (typeof parsed.bgmVolumePct !== "number" || typeof parsed.sfxVolumePct !== "number") {
+      return null;
+    }
+    return {
+      bgmVolumePct: Math.max(0, Math.min(100, Math.round(parsed.bgmVolumePct))),
+      sfxVolumePct: Math.max(0, Math.min(100, Math.round(parsed.sfxVolumePct))),
+    };
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_FLAGS: StoredGenFlags = {
   hideUsername: false,
@@ -91,14 +132,33 @@ function loadInitialLayout(hideUsername: boolean): LayoutConfig {
 
 export function ThreadsGeneratorPage({
   generatedVideos,
+  studioSettings,
+  settingsSavedEpoch = 0,
   onJobsCreated,
   onRefreshVideos,
   onSelectForPublish,
+  onDeleteVideo,
+  onOpenSettings,
 }: ThreadsGeneratorPageProps) {
   const [urlsText, setUrlsText] = useState("");
   const [commentMode, setCommentMode] = useState<CommentMode>("top_likes_no_author");
   const [maxComments, setMaxComments] = useState(8);
-  const [voiceSpeed, setVoiceSpeed] = useState(1.25);
+  const [voiceSpeedUserEdited, setVoiceSpeedUserEdited] = useState<boolean>(
+    () => loadStoredVoiceSpeed() !== null
+  );
+  const [voiceSpeed, setVoiceSpeed] = useState<number>(() => loadStoredVoiceSpeed() ?? 1.25);
+
+  const [audioMixUserEdited, setAudioMixUserEdited] = useState<boolean>(
+    () => loadStoredAudioMix() !== null
+  );
+  const [bgmVolumePct, setBgmVolumePct] = useState<number>(
+    () => loadStoredAudioMix()?.bgmVolumePct ?? 20
+  );
+  const [sfxVolumePct, setSfxVolumePct] = useState<number>(
+    () => loadStoredAudioMix()?.sfxVolumePct ?? 0
+  );
+  const [lastBgmPct, setLastBgmPct] = useState<number>(20);
+  const [lastSfxPct, setLastSfxPct] = useState<number>(40);
 
   const [flags, setFlags] = useState<StoredGenFlags>(loadInitialFlags);
   const [layout, setLayout] = useState<LayoutConfig>(() =>
@@ -106,6 +166,74 @@ export function ThreadsGeneratorPage({
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (settingsSavedEpoch > 0) {
+      setAudioMixUserEdited(false);
+      setVoiceSpeedUserEdited(false);
+    }
+  }, [settingsSavedEpoch]);
+
+  useEffect(() => {
+    if (!studioSettings) return;
+    if (!audioMixUserEdited) {
+      const defBgm = studioSettings.media.bgm_enabled ? studioSettings.media.bgm_volume_pct : 0;
+      const defSfx = studioSettings.media.sfx_enabled ? studioSettings.media.sfx_volume_pct : 0;
+      setBgmVolumePct(defBgm);
+      setSfxVolumePct(defSfx);
+      if (defBgm > 0) setLastBgmPct(defBgm);
+      if (defSfx > 0) setLastSfxPct(defSfx);
+    }
+    if (!voiceSpeedUserEdited) {
+      setVoiceSpeed(studioSettings.voice.voice_speed || 1.2);
+    }
+  }, [audioMixUserEdited, voiceSpeedUserEdited, studioSettings]);
+
+  const updateVoiceSpeed = (nextSpeed: number) => {
+    const clamped = Math.max(0.7, Math.min(1.8, Number(nextSpeed) || 1.2));
+    setVoiceSpeedUserEdited(true);
+    setVoiceSpeed(clamped);
+    try {
+      localStorage.setItem(VOICE_SPEED_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const resetAudioAndSpeedToSettings = () => {
+    if (!studioSettings) return;
+    const defBgm = studioSettings.media.bgm_enabled ? studioSettings.media.bgm_volume_pct : 0;
+    const defSfx = studioSettings.media.sfx_enabled ? studioSettings.media.sfx_volume_pct : 0;
+    setAudioMixUserEdited(false);
+    setVoiceSpeedUserEdited(false);
+    setBgmVolumePct(defBgm);
+    setSfxVolumePct(defSfx);
+    setVoiceSpeed(studioSettings.voice.voice_speed || 1.2);
+    try {
+      localStorage.removeItem(AUDIO_MIX_STORAGE_KEY);
+      localStorage.removeItem(VOICE_SPEED_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const updateAudioMix = (nextBgm: number, nextSfx: number) => {
+    const clampedBgm = Math.max(0, Math.min(100, Math.round(nextBgm)));
+    const clampedSfx = Math.max(0, Math.min(100, Math.round(nextSfx)));
+    setAudioMixUserEdited(true);
+    setBgmVolumePct(clampedBgm);
+    setSfxVolumePct(clampedSfx);
+    if (clampedBgm > 0) setLastBgmPct(clampedBgm);
+    if (clampedSfx > 0) setLastSfxPct(clampedSfx);
+    try {
+      localStorage.setItem(
+        AUDIO_MIX_STORAGE_KEY,
+        JSON.stringify({ bgmVolumePct: clampedBgm, sfxVolumePct: clampedSfx })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   useEffect(() => {
     try {
@@ -143,6 +271,10 @@ export function ThreadsGeneratorPage({
         use_ai_normalizer: flags.useAiNormalizer,
         generate_high_ctr_metadata: flags.generateHighCtrMetadata,
         require_review: flags.requireReview,
+        bgm_volume_pct: bgmVolumePct,
+        sfx_volume_pct: sfxVolumePct,
+        bgm_enabled: bgmVolumePct > 0,
+        sfx_enabled: sfxVolumePct > 0,
         layout: { ...layout, hide_username: flags.hideUsername },
       });
       onJobsCreated(jobs);
@@ -164,6 +296,17 @@ export function ThreadsGeneratorPage({
               <span className="step-badge">1</span>
               Nhập Link Threads ({parsedUrls.length} link)
             </div>
+            {onOpenSettings && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onOpenSettings}
+                title="Cấu hình giọng đọc AI, clone giọng, kho nhạc nền & SFX"
+              >
+                <Settings size={13} />
+                Giọng &amp; Kho Media
+              </button>
+            )}
           </div>
 
           <div className="form-grid form-grid-stretch">
@@ -219,7 +362,117 @@ export function ThreadsGeneratorPage({
                   max={1.8}
                   className="input"
                   value={voiceSpeed}
-                  onChange={(e) => setVoiceSpeed(Math.max(0.7, Number(e.target.value) || 1.25))}
+                  onChange={(e) => updateVoiceSpeed(Number(e.target.value))}
+                />
+              </div>
+            </div>
+
+            {studioSettings && (
+              <div className="voice-summary-bar">
+                <span className="voice-summary-text">
+                  <Mic size={13} aria-hidden="true" />
+                  <span>
+                    Giọng đọc:{" "}
+                    <strong>{studioSettings.voice.selected_voices.length} giọng</strong> ·{" "}
+                    {studioSettings.voice.voice_assign_mode === "single"
+                      ? "1 giọng cố định"
+                      : "Ngẫu nhiên theo tác giả"}
+                  </span>
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  {(audioMixUserEdited || voiceSpeedUserEdited) && (
+                    <button
+                      type="button"
+                      className="thumb-clear-link"
+                      onClick={resetAudioAndSpeedToSettings}
+                      title="Đưa tốc độ đọc, BGM & SFX về mặc định của Cài đặt Studio"
+                    >
+                      <RotateCcw size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
+                      Theo cài đặt
+                    </button>
+                  )}
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      className="thumb-clear-link"
+                      style={{ color: "var(--accent)" }}
+                      onClick={onOpenSettings}
+                    >
+                      Đổi giọng
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="audio-mix-panel">
+              <div className="audio-mix-row">
+                <div className="audio-mix-head">
+                  <span className="audio-mix-label">
+                    <Music size={14} aria-hidden="true" />
+                    <span>Nhạc nền (BGM)</span>
+                  </span>
+                  <div className="audio-mix-controls">
+                    <button
+                      type="button"
+                      className={`audio-mute-btn ${bgmVolumePct > 0 ? "active" : ""}`}
+                      onClick={() =>
+                        updateAudioMix(bgmVolumePct > 0 ? 0 : lastBgmPct || 20, sfxVolumePct)
+                      }
+                      title={bgmVolumePct > 0 ? "Tắt nhạc nền" : "Bật nhạc nền"}
+                      aria-label={bgmVolumePct > 0 ? "Tắt nhạc nền" : "Bật nhạc nền"}
+                    >
+                      {bgmVolumePct > 0 ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                    </button>
+                    <span className={`audio-pct-pill ${bgmVolumePct > 0 ? "on" : ""}`}>
+                      {bgmVolumePct > 0 ? `${bgmVolumePct}%` : "Tắt"}
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  className="range-slider"
+                  aria-label="Âm lượng nhạc nền BGM"
+                  value={bgmVolumePct}
+                  onChange={(e) => updateAudioMix(Number(e.target.value), sfxVolumePct)}
+                />
+              </div>
+
+              <div className="audio-mix-row">
+                <div className="audio-mix-head">
+                  <span className="audio-mix-label">
+                    <Zap size={14} aria-hidden="true" />
+                    <span>Hiệu ứng chuyển cảnh (SFX)</span>
+                  </span>
+                  <div className="audio-mix-controls">
+                    <button
+                      type="button"
+                      className={`audio-mute-btn ${sfxVolumePct > 0 ? "active" : ""}`}
+                      onClick={() =>
+                        updateAudioMix(bgmVolumePct, sfxVolumePct > 0 ? 0 : lastSfxPct || 40)
+                      }
+                      title={sfxVolumePct > 0 ? "Tắt SFX chuyển thẻ" : "Bật SFX chuyển thẻ"}
+                      aria-label={sfxVolumePct > 0 ? "Tắt SFX chuyển thẻ" : "Bật SFX chuyển thẻ"}
+                    >
+                      {sfxVolumePct > 0 ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                    </button>
+                    <span className={`audio-pct-pill ${sfxVolumePct > 0 ? "on" : ""}`}>
+                      {sfxVolumePct > 0 ? `${sfxVolumePct}%` : "Tắt"}
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  className="range-slider"
+                  aria-label="Âm lượng hiệu ứng chuyển cảnh SFX"
+                  value={sfxVolumePct}
+                  onChange={(e) => updateAudioMix(bgmVolumePct, Number(e.target.value))}
                 />
               </div>
             </div>
@@ -314,6 +567,7 @@ export function ThreadsGeneratorPage({
         videos={generatedVideos}
         onRefresh={onRefreshVideos}
         onSelectForPublish={onSelectForPublish}
+        onDeleteVideo={onDeleteVideo}
       />
     </div>
   );
