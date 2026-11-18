@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import threading
 from typing import Any, Callable
+import urllib.parse
 
 from ..ai.metadata_generator import (
     GeneratedMetadata,
@@ -26,6 +27,7 @@ from ..core.models import (
     ensure_root_first,
 )
 from .headless_pipeline import ACTIVE_STAGES, HeadlessPipelineManager
+from .upload_store import UploadStore
 
 _INTERNAL_DIAGNOSTIC_JSONS = {
     "content.json",
@@ -104,11 +106,13 @@ class GenerationManager:
         store_path: Path | None = None,
         emit_event: Callable[[str, dict[str, Any]], None] | None = None,
         pipeline: HeadlessPipelineManager | None = None,
+        upload_store: UploadStore | None = None,
     ) -> None:
         self.settings = settings
         self._emit = emit_event or (lambda _ev, _data: None)
         self._lock = threading.Lock()
         self._env_ready = False
+        self._upload_store = upload_store
 
         if store_path is not None:
             resolved_store = store_path
@@ -400,6 +404,35 @@ class GenerationManager:
 
         return meta
 
+    def _get_upload_store(self) -> UploadStore:
+        if self._upload_store is None:
+            self._upload_store = UploadStore(output_dir=self.settings.resolved_output_root())
+        return self._upload_store
+
+    def _resolve_cover_thumbnail(self, rel: str, raw: dict[str, Any]) -> tuple[str | None, str]:
+        """Resolve (selected_thumbnail_id, thumbnail_url) from sidecar override or default Threads post image."""
+        store = self._get_upload_store()
+        if "selected_thumbnail_id" in raw:
+            saved_id = raw.get("selected_thumbnail_id")
+            if saved_id == "":
+                return "", ""
+            if isinstance(saved_id, str) and saved_id.strip():
+                clean_id = saved_id.strip()
+                try:
+                    store.resolve_thumbnail(clean_id)
+                    encoded = urllib.parse.quote(clean_id, safe="")
+                    return clean_id, f"/api/thumbnails/preview?thumbnail_id={encoded}"
+                except Exception:
+                    pass
+
+        try:
+            thumbs = store.list_threads_thumbnails_for_output(rel)
+            if thumbs:
+                return str(thumbs[0]["thumbnail_id"]), str(thumbs[0]["preview_url"])
+        except Exception:
+            pass
+        return None, ""
+
     def list_generated_videos(self, limit: int = 60) -> list[dict[str, Any]]:
         """Scan output/ for generated .mp4 + .json sidecars and return clean UI items."""
         output_root = self.settings.resolved_output_root().resolve()
@@ -419,6 +452,7 @@ class GenerationManager:
                     continue
                 rel = mp4_path.resolve().relative_to(output_root).as_posix()
                 stat = mp4_path.stat()
+                selected_thumb_id, thumb_url = self._resolve_cover_thumbnail(rel, raw)
                 items.append(
                     (
                         stat.st_mtime,
@@ -436,6 +470,8 @@ class GenerationManager:
                             "published_links": [str(u) for u in (raw.get("published_links") or [])],
                             "created_at": str(raw.get("created_at") or ""),
                             "preview_url": f"/api/media/preview?source_type=output&source_id={rel}",
+                            "selected_thumbnail_id": selected_thumb_id,
+                            "thumbnail_url": thumb_url,
                         },
                     )
                 )
@@ -445,13 +481,44 @@ class GenerationManager:
         items.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in items[:limit]]
 
+    def update_sidecar_selected_thumbnail(
+        self,
+        video_rel_path: str,
+        thumbnail_id: str | None,
+    ) -> tuple[str | None, str]:
+        """Persist chosen thumbnail_id (or '' when explicitly cleared) in the sidecar JSON."""
+        output_root = self.settings.resolved_output_root().resolve()
+        mp4_path = (output_root / video_rel_path.strip()).resolve()
+        if not mp4_path.is_relative_to(output_root) or not mp4_path.is_file():
+            raise FileNotFoundError("Không tìm thấy video output.")
+        sidecar = _sidecar_path_for_mp4(mp4_path)
+        if not sidecar.is_file():
+            raise FileNotFoundError("Không tìm thấy file sidecar JSON của video.")
+
+        clean_id = (thumbnail_id or "").strip()
+        if clean_id:
+            self._get_upload_store().resolve_thumbnail(clean_id)
+
+        rel = mp4_path.relative_to(output_root).as_posix()
+        with self._lock:
+            raw = json.loads(sidecar.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Sidecar JSON không hợp lệ.")
+            raw["selected_thumbnail_id"] = clean_id
+            sidecar.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            resolved_id, resolved_url = self._resolve_cover_thumbnail(rel, raw)
+
+        self._emit("generated_videos_updated", {"videos": self.list_generated_videos()})
+        return resolved_id, resolved_url
+
     def update_sidecar_publish_status(
         self,
         video_rel_path: str,
         status: str,
         links: list[str] | None = None,
+        selected_thumbnail_id: str | None = None,
     ) -> None:
-        """Update publish_status in the sidecar JSON if the published output video has one."""
+        """Update publish_status (and optionally selected_thumbnail_id) in the sidecar JSON."""
         output_root = self.settings.resolved_output_root().resolve()
         mp4_path = (output_root / video_rel_path).resolve()
         if not mp4_path.is_relative_to(output_root) or not mp4_path.is_file():
@@ -465,6 +532,8 @@ class GenerationManager:
                 if not isinstance(raw, dict):
                     return
                 raw["publish_status"] = status
+                if selected_thumbnail_id is not None:
+                    raw["selected_thumbnail_id"] = selected_thumbnail_id.strip()
                 if links:
                     existing = list(raw.get("published_links") or [])
                     for lnk in links:

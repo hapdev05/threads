@@ -108,6 +108,7 @@ export interface LayoutConfig {
   card_theme: "light" | "dark";
   hide_username: boolean;
   sub_enabled: boolean;
+  sub_auto_adjust: boolean;
   sub_x_pct: number;
   sub_y_pct: number;
   sub_w_pct: number;
@@ -236,6 +237,8 @@ export interface GeneratedVideoItem {
   published_links: string[];
   created_at: string;
   preview_url: string;
+  selected_thumbnail_id?: string | null;
+  thumbnail_url?: string;
 }
 
 export interface BrowserProviderInfo {

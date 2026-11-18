@@ -97,6 +97,8 @@ class UploadConfig:
 
     channel_id: str
     video_path: str
+    channel_handle: Optional[str] = None
+    channel_name: Optional[str] = None
 
     # Basic details
     title: Optional[str] = None
@@ -597,14 +599,284 @@ def _upload_thumbnail(page: Page, dialog: Locator, thumbnail_path: Optional[str]
     return False, "Quá thời gian chờ YouTube tải xong ảnh bìa"
 
 
+_CREATE_BTN_SELECTOR = (
+    'button[aria-label="Create"], button[aria-label="Tạo"], '
+    "ytcp-button#create-icon button, #create-icon button"
+)
+
+
+def _goto_with_retry(page: Page, url: str, timeout: int = 45000) -> None:
+    """Navigate with 1 automatic retry for transient network resets during account switches."""
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    except Exception as exc:
+        err_msg = str(exc)
+        if any(k in err_msg for k in ("NS_ERROR_NET_RESET", "ERR_NETWORK_CHANGED", "ERR_CONNECTION_RESET")):
+            page.wait_for_timeout(1500)
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        else:
+            raise
+
+
+def _wait_studio_ready_or_detect_mismatch(page: Page, channel_id: str, timeout_ms: int = 20000) -> bool:
+    """Wait for YouTube Studio's Create button or detect active Brand Account mismatch early.
+
+    Returns True when Studio is ready on `channel_id`, or False when the current session is
+    active on a different YouTube Brand Account (e.g. 'Oops, you don't have permission' /
+    'Switch account' / redirected to another `UC...` channel).
+    """
+    elapsed = 0
+    step = 500
+    while elapsed < timeout_ms:
+        cur_url = page.url or ""
+        if "accounts.google.com/ServiceLogin" in cur_url or "accounts.google.com/v3/signin" in cur_url:
+            raise RuntimeError("Phiên đăng nhập Google/YouTube đã hết hạn — vui lòng đăng nhập lại profile.")
+
+        try:
+            _dismiss_studio_modals(page)
+        except Exception:
+            pass
+
+        create_btn = page.locator(_CREATE_BTN_SELECTOR).first
+        if create_btn.count() > 0 and create_btn.is_visible():
+            if channel_id:
+                m = re.search(r"/channel/(UC[^/?#]+)", page.url or "")
+                if m and m.group(1) != channel_id:
+                    return False
+            return True
+
+        if elapsed >= 1500:
+            try:
+                is_mismatch = page.evaluate(
+                    """() => {
+                        if (location.pathname.includes('channel_switcher')) return true;
+                        if (document.querySelector(
+                            'ytcp-permission-error, ytcp-error-page, #switch-account-button, ' +
+                            'a[href*="channel_switcher"], ytcp-channel-creation-dialog'
+                        )) {
+                            return true;
+                        }
+                        const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                        if (!txt) return false;
+                        return (
+                            txt.includes("don't have permission") ||
+                            txt.includes("do not have permission") ||
+                            txt.includes("không có quyền") ||
+                            (txt.includes("switch account") && (txt.includes("oops") || txt.includes("studio"))) ||
+                            (txt.includes("chuyển đổi tài khoản") && (txt.includes("rất tiếc") || txt.includes("studio")))
+                        );
+                    }"""
+                )
+                if is_mismatch:
+                    return False
+            except Exception:
+                pass
+
+        page.wait_for_timeout(step)
+        elapsed += step
+
+    return False
+
+
+def _open_youtube_switch_account_menu(page: Page) -> Locator:
+    """Open YouTube home, click top-right avatar, and open the Switch account submenu."""
+    _goto_with_retry(page, "https://www.youtube.com/")
+    avatar_btn = page.locator("button#avatar-btn").first
+    sign_in_btn = page.locator('a[href*="accounts.google.com/ServiceLogin"]').first
+
+    elapsed = 0
+    while elapsed < 20000:
+        if avatar_btn.count() > 0 and avatar_btn.is_visible():
+            break
+        if elapsed >= 2500 and sign_in_btn.count() > 0 and sign_in_btn.is_visible():
+            raise RuntimeError("Phiên đăng nhập Google/YouTube đã hết hạn — vui lòng đăng nhập lại profile.")
+        page.wait_for_timeout(500)
+        elapsed += 500
+    else:
+        avatar_btn.wait_for(state="visible", timeout=5000)
+
+    avatar_btn.click()
+
+    menu = page.locator("ytd-multi-page-menu-renderer").first
+    menu.wait_for(state="visible", timeout=10000)
+
+    switch_item = menu.locator(
+        "yt-multi-page-menu-section-renderer:nth-of-type(1) ytd-compact-link-renderer[has-secondary]"
+    ).first
+    switch_item.wait_for(state="visible", timeout=10000)
+    switch_item.click()
+
+    items = page.locator("ytd-account-item-renderer")
+    items.first.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(500)
+    return items
+
+
+def _match_account_item_index(items: Locator, cfg: UploadConfig) -> Optional[int]:
+    """Find the 0-based index of the target Brand Account in `ytd-account-item-renderer`."""
+    total = items.count()
+    if total == 0:
+        return None
+
+    target_id = (cfg.channel_id or "").strip()
+    target_handle = (cfg.channel_handle or "").strip().lstrip("@").lower()
+    target_name = (cfg.channel_name or "").strip().lower()
+
+    snapshots: list[dict[str, str]] = []
+    for idx in range(total):
+        item = items.nth(idx)
+        try:
+            info = item.evaluate(
+                """(el) => {
+                    const titleEl = el.querySelector('#channel-title');
+                    const title = titleEl ? (titleEl.textContent || '').trim() : '';
+                    const text = (el.innerText || el.textContent || '').trim();
+                    let dataJson = '';
+                    try {
+                        dataJson = JSON.stringify(el.data || el.__data || {});
+                    } catch (_) {}
+                    return { title, text, dataJson };
+                }"""
+            )
+        except Exception:
+            txt = ""
+            try:
+                txt = item.inner_text().strip()
+            except Exception:
+                pass
+            info = {"title": "", "text": txt, "dataJson": ""}
+        snapshots.append(info)
+
+    if target_id:
+        for idx, info in enumerate(snapshots):
+            if target_id in (info.get("dataJson") or "") or target_id in (info.get("text") or ""):
+                return idx
+
+    if target_handle:
+        for idx, info in enumerate(snapshots):
+            lines = [ln.strip().lstrip("@").lower() for ln in (info.get("text") or "").splitlines() if ln.strip()]
+            if target_handle in lines:
+                return idx
+            data_lower = (info.get("dataJson") or "").lower()
+            if f'"@{target_handle}"' in data_lower or f'"/{target_handle}"' in data_lower:
+                return idx
+
+    if target_name:
+        for idx, info in enumerate(snapshots):
+            title_lower = (info.get("title") or "").strip().lower()
+            if title_lower and title_lower == target_name:
+                return idx
+            lines = [ln.strip().lower() for ln in (info.get("text") or "").splitlines() if ln.strip()]
+            if lines and lines[0] == target_name:
+                return idx
+
+    return None
+
+
+def _wait_account_switch_complete(page: Page, timeout_ms: int = 25000) -> None:
+    """Wait until YouTube finishes `/signin?action_handle_signin=true` redirect and settles on home."""
+    try:
+        page.locator("ytd-account-item-renderer").first.wait_for(state="hidden", timeout=10000)
+    except Exception:
+        pass
+
+    page.wait_for_timeout(1200)
+    elapsed = 1200
+    step = 400
+    while elapsed < timeout_ms:
+        cur_url = (page.url or "").lower()
+        in_flight = (
+            "/signin" in cur_url
+            or "accounts.google.com" in cur_url
+            or "channel_switcher" in cur_url
+        )
+        if not in_flight and "youtube.com" in cur_url:
+            try:
+                avatar_btn = page.locator("button#avatar-btn").first
+                menu_open = page.locator("ytd-multi-page-menu-renderer").first
+                if (
+                    avatar_btn.count() > 0
+                    and avatar_btn.is_visible()
+                    and not (menu_open.count() > 0 and menu_open.is_visible())
+                ):
+                    page.wait_for_timeout(500)
+                    return
+            except Exception:
+                pass
+        page.wait_for_timeout(step)
+        elapsed += step
+
+
+def _switch_youtube_channel(page: Page, cfg: UploadConfig) -> bool:
+    """Switch the browser's active YouTube Brand Account to `cfg` and open its Studio page."""
+    items = _open_youtube_switch_account_menu(page)
+    total = items.count()
+    if total == 0:
+        return False
+
+    def _activate_and_verify(idx: int) -> bool:
+        item = page.locator("ytd-account-item-renderer").nth(idx)
+        is_selected = False
+        try:
+            sel_icon = item.locator("yt-icon#selected").first
+            is_selected = sel_icon.count() > 0 and sel_icon.is_visible()
+        except Exception:
+            pass
+
+        opt = item.locator('tp-yt-paper-icon-item[role="option"]').first
+        if opt.count() > 0:
+            opt.click()
+        else:
+            item.click()
+
+        if not is_selected:
+            _wait_account_switch_complete(page, timeout_ms=25000)
+        else:
+            page.wait_for_timeout(800)
+
+        _goto_with_retry(page, f"https://studio.youtube.com/channel/{cfg.channel_id}")
+        return _wait_studio_ready_or_detect_mismatch(page, cfg.channel_id, timeout_ms=25000)
+
+    matched_idx = _match_account_item_index(items, cfg)
+    if matched_idx is not None:
+        return _activate_and_verify(matched_idx)
+
+    # Fallback when only `channel_id` was provided (e.g. CLI) and `el.data` lacked `UC...`
+    candidate_indices: list[int] = []
+    for idx in range(total):
+        try:
+            sel_icon = items.nth(idx).locator("yt-icon#selected").first
+            if sel_icon.count() > 0 and sel_icon.is_visible():
+                continue
+        except Exception:
+            pass
+        candidate_indices.append(idx)
+
+    for attempt, idx in enumerate(candidate_indices):
+        if attempt > 0:
+            _open_youtube_switch_account_menu(page)
+        if _activate_and_verify(idx):
+            return True
+
+    return False
+
+
 def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     """Execute the full YouTube Studio upload flow for a single video."""
     studio_url = f"https://studio.youtube.com/channel/{cfg.channel_id}"
-    page.goto(studio_url, wait_until="domcontentloaded")
+    _goto_with_retry(page, studio_url)
+
+    if not _wait_studio_ready_or_detect_mismatch(page, cfg.channel_id, timeout_ms=20000):
+        if not _switch_youtube_channel(page, cfg):
+            target_label = cfg.channel_handle or cfg.channel_name or cfg.channel_id
+            raise RuntimeError(
+                f"Không thể chuyển sang kênh YouTube '{target_label}' ({cfg.channel_id}) trong profile hiện tại. "
+                "Vui lòng kiểm tra lại phiên đăng nhập hoặc quét lại kênh."
+            )
 
     # 1. Open Upload dialog via Create -> Upload videos (language-independent)
-    create_btn = page.locator('button[aria-label="Create"], button[aria-label="Tạo"]').first
-    create_btn.wait_for(state="visible", timeout=30000)
+    create_btn = page.locator(_CREATE_BTN_SELECTOR).first
+    create_btn.wait_for(state="visible", timeout=15000)
     page.wait_for_timeout(800)
     _dismiss_studio_modals(page)
     upload_item = page.locator('tp-yt-paper-dialog:visible tp-yt-paper-item').first

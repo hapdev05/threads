@@ -26,6 +26,7 @@ interface StoredGenFlags {
 }
 
 const GEN_FLAGS_STORAGE_KEY = "ts_web_gen_flags_v1";
+const LAYOUT_STORAGE_KEY = "ts_web_layout_v1";
 
 const DEFAULT_FLAGS: StoredGenFlags = {
   hideUsername: false,
@@ -62,6 +63,7 @@ const DEFAULT_LAYOUT: LayoutConfig = {
   card_theme: "light",
   hide_username: false,
   sub_enabled: true,
+  sub_auto_adjust: true,
   sub_x_pct: 50,
   sub_y_pct: 64,
   sub_w_pct: 86,
@@ -69,6 +71,23 @@ const DEFAULT_LAYOUT: LayoutConfig = {
   sub_radius_px: 0,
   sub_fit: "cover",
 };
+
+function loadInitialLayout(hideUsername: boolean): LayoutConfig {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_LAYOUT, hide_username: hideUsername };
+    const parsed = JSON.parse(raw) as Partial<LayoutConfig>;
+    return {
+      ...DEFAULT_LAYOUT,
+      ...parsed,
+      sub_auto_adjust: Boolean(parsed.sub_auto_adjust ?? DEFAULT_LAYOUT.sub_auto_adjust),
+      sub_enabled: Boolean(parsed.sub_enabled ?? DEFAULT_LAYOUT.sub_enabled),
+      hide_username: hideUsername,
+    };
+  } catch {
+    return { ...DEFAULT_LAYOUT, hide_username: hideUsername };
+  }
+}
 
 export function ThreadsGeneratorPage({
   generatedVideos,
@@ -82,10 +101,9 @@ export function ThreadsGeneratorPage({
   const [voiceSpeed, setVoiceSpeed] = useState(1.25);
 
   const [flags, setFlags] = useState<StoredGenFlags>(loadInitialFlags);
-  const [layout, setLayout] = useState<LayoutConfig>(() => ({
-    ...DEFAULT_LAYOUT,
-    hide_username: loadInitialFlags().hideUsername,
-  }));
+  const [layout, setLayout] = useState<LayoutConfig>(() =>
+    loadInitialLayout(loadInitialFlags().hideUsername)
+  );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -96,6 +114,14 @@ export function ThreadsGeneratorPage({
       // Ignore storage quota errors
     }
   }, [flags]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [layout]);
 
   const parsedUrls = urlsText
     .split(/\r?\n/)
@@ -131,8 +157,8 @@ export function ThreadsGeneratorPage({
   return (
     <div className="col-stack">
       <div className="gen-top-split">
-        {/* Card 1: Dán link Threads & Cấu hình */}
-        <section className="card">
+        {/* Card 1: Dán link Threads & Cấu hình (chiều cao bằng cột Sân Khấu, textarea tự giãn) */}
+        <section className="card card-stretch">
           <div className="card-header">
             <div className="card-title">
               <span className="step-badge">1</span>
@@ -140,11 +166,10 @@ export function ThreadsGeneratorPage({
             </div>
           </div>
 
-          <div className="form-grid">
-            <div>
+          <div className="form-grid form-grid-stretch">
+            <div className="textarea-grow-wrap">
               <textarea
-                className="textarea"
-                style={{ minHeight: 150, fontFamily: "ui-monospace, monospace", fontSize: 12.5 }}
+                className="textarea textarea-grow"
                 placeholder={
                   "Dán 1 hoặc nhiều đường link bài viết Threads (mỗi dòng 1 link)...\nVí dụ:\nhttps://www.threads.com/@user/post/ABC123\nhttps://www.threads.com/share/XYZ789"
                 }
@@ -276,7 +301,7 @@ export function ThreadsGeneratorPage({
           </div>
         </section>
 
-        {/* Card 2: Sân khấu 9:16 kéo thả */}
+        {/* Card 2: Sân khấu 9:16 kéo thả (Dynamic clamp & collision-push) */}
         <StageCanvasEditor
           layout={layout}
           onChange={setLayout}
@@ -284,7 +309,7 @@ export function ThreadsGeneratorPage({
         />
       </div>
 
-      {/* Card 3: Grid Video Đã Tạo (ẩn JSON sidecar) */}
+      {/* Card 3: Grid Video Đã Tạo (Cover Art + Bottom Gradient Overlay) */}
       <GeneratedVideosGrid
         videos={generatedVideos}
         onRefresh={onRefreshVideos}

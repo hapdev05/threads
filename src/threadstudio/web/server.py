@@ -230,7 +230,13 @@ def create_app(
     live_channels = _LiveChannelStore(channel_store or ChannelStore())
     uploads = upload_store or UploadStore(output_dir=cfg.resolved_output_root())
     jobs = job_manager or JobManager()
-    gen_mgr = generation_manager or GenerationManager(cfg, emit_event=jobs.emit_event)
+    gen_mgr = generation_manager or GenerationManager(
+        cfg,
+        emit_event=jobs.emit_event,
+        upload_store=uploads,
+    )
+    if getattr(gen_mgr, "_upload_store", None) is None:
+        gen_mgr._upload_store = uploads
 
     def _serialize_channel(ch: SocialChannel) -> dict:
         d = ch.to_dict()
@@ -517,7 +523,12 @@ def create_app(
             thumbnail_path=thumbnail_path,
         )
         if stored.source_type == "output":
-            gen_mgr.update_sidecar_publish_status(stored.source_id, "publishing")
+            sidecar_thumb = (thumbnail_id or "") if "thumbnail_id" in body else None
+            gen_mgr.update_sidecar_publish_status(
+                stored.source_id,
+                "publishing",
+                selected_thumbnail_id=sidecar_thumb,
+            )
         return web.json_response({"job": job}, status=202)
 
     def _resolve_retry_paths(orig) -> tuple[str, str | None]:
@@ -645,6 +656,30 @@ def create_app(
 
     async def handle_generated_videos(_request: web.Request) -> web.Response:
         return web.json_response({"videos": gen_mgr.list_generated_videos()})
+
+    async def handle_put_generated_video_thumbnail(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+        video_rel_path = str(body.get("video_rel_path") or "").strip()
+        if not video_rel_path:
+            return web.json_response({"error": "Thiếu video_rel_path."}, status=400)
+        raw_tid = body.get("thumbnail_id")
+        tid = str(raw_tid).strip() if raw_tid is not None else ""
+        try:
+            resolved_id, resolved_url = gen_mgr.update_sidecar_selected_thumbnail(video_rel_path, tid)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(
+            {
+                "ok": True,
+                "selected_thumbnail_id": resolved_id,
+                "thumbnail_url": resolved_url,
+            }
+        )
 
     async def handle_ai_generate_metadata(request: web.Request) -> web.Response:
         try:
@@ -1039,6 +1074,7 @@ def create_app(
     app.router.add_post("/api/generate/jobs/{job_id}/resume", handle_resume_gen_job)
     app.router.add_post("/api/generate/jobs/{job_id}/cancel", handle_cancel_gen_job)
     app.router.add_get("/api/generated-videos", handle_generated_videos)
+    app.router.add_put("/api/generated-videos/thumbnail", handle_put_generated_video_thumbnail)
     app.router.add_post("/api/ai/generate-metadata", handle_ai_generate_metadata)
 
     app.router.add_get("/", handle_spa)

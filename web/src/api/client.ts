@@ -223,6 +223,25 @@ export async function fetchGeneratedVideos(): Promise<GeneratedVideoItem[]> {
   return data.videos;
 }
 
+export async function updateGeneratedVideoThumbnail(
+  videoRelPath: string,
+  thumbnailId: string | null
+): Promise<{
+  ok: boolean;
+  selected_thumbnail_id: string | null;
+  thumbnail_url: string;
+}> {
+  const res = await fetch("/api/generated-videos/thumbnail", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      video_rel_path: videoRelPath,
+      thumbnail_id: thumbnailId ?? "",
+    }),
+  });
+  return parseJson(res);
+}
+
 export async function generateAiMetadata(
   payload: GenerateMetadataPayload
 ): Promise<GeneratedMetadataDTO> {

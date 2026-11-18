@@ -102,6 +102,8 @@ class UnifiedPostConfig:
 
     targets: list[str] = field(default_factory=lambda: ["youtube", "tiktok"])
     youtube_channel_id: Optional[str] = None
+    youtube_channel_handle: Optional[str] = None
+    youtube_channel_name: Optional[str] = None
 
     # Visibility: "PUBLIC" | "PRIVATE" | "UNLISTED"
     visibility: str = "PUBLIC"
@@ -202,6 +204,8 @@ def map_to_youtube(cfg: UnifiedPostConfig) -> UploadConfig:
     kwargs: dict[str, Any] = {
         "channel_id": cfg.youtube_channel_id or "",
         "video_path": cfg.video_path,
+        "channel_handle": cfg.youtube_channel_handle,
+        "channel_name": cfg.youtube_channel_name,
         "title": yt_title,
         "description": cfg.description,
         "thumbnail_path": cfg.thumbnail_path,

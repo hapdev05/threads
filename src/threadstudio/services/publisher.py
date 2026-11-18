@@ -147,6 +147,8 @@ def publish_to_channels(
                     publish_at=request.publish_at or None,
                     targets=targets,
                     youtube_channel_id=yt_ch.account_id if yt_ch else None,
+                    youtube_channel_handle=yt_ch.handle if yt_ch else None,
+                    youtube_channel_name=yt_ch.display_name if yt_ch else None,
                     visibility=request.visibility,
                     dry_run=request.dry_run,
                 )

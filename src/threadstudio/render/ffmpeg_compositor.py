@@ -11,9 +11,17 @@ from typing import Callable
 import wave
 
 import numpy as np
+from PIL import Image
 
 from ..core.ffmpeg_utils import get_ffmpeg_cmd, probe_duration_safe
-from ..core.models import LayoutConfig, MediaConfig, SegmentItem, VideoJob
+from ..core.models import (
+    LayoutConfig,
+    MediaConfig,
+    SegmentItem,
+    StageSolvedPx,
+    VideoJob,
+    solve_stage_layout_px,
+)
 
 CANVAS_W = 1080
 CANVAS_H = 1920
@@ -312,8 +320,9 @@ def _build_sub_video_reel(
 ) -> tuple[Path, list[str]]:
     """Stitch random muted B-roll clips scaled/cropped to exact sub-video box dimensions."""
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    target_w = max(64, int(round(CANVAS_W * layout.sub_w_pct / 100.0)) & ~1)
-    target_h = max(64, int(round(CANVAS_H * layout.sub_h_pct / 100.0)) & ~1)
+    base_box = solve_stage_layout_px(layout, 920, 300, canvas_w=CANVAS_W, canvas_h=CANVAS_H)
+    target_w = base_box.sub_w
+    target_h = base_box.sub_h
 
     picked: list[Path] = []
     acc = 0.0
@@ -367,6 +376,96 @@ def _build_sub_video_reel(
     return out_mp4, [str(p) for p in picked]
 
 
+def _read_card_png_size(card_png_path: str) -> tuple[int, int]:
+    """Read rendered card PNG header dimensions lazily without full pixel decode."""
+    if card_png_path:
+        p = Path(card_png_path)
+        if p.is_file():
+            try:
+                with Image.open(p) as im:
+                    if im.width > 0 and im.height > 0:
+                        return int(im.width), int(im.height)
+            except Exception:
+                pass
+    return 920, 300
+
+
+def _build_compositor_filter_graph(
+    segments: list[SegmentItem],
+    layout: LayoutConfig,
+    *,
+    has_sub_reel: bool,
+    canvas_w: int = CANVAS_W,
+    canvas_h: int = CANVAS_H,
+) -> tuple[list[str], list[StageSolvedPx]]:
+    """Build FFmpeg filter_complex chains with per-segment card clamping & collision-push sub-video Y(t)."""
+    next_idx = 2
+    sub_idx: int | None = None
+    if has_sub_reel:
+        sub_idx = next_idx
+        next_idx += 1
+
+    boxes: list[StageSolvedPx] = []
+    card_entries: list[tuple[int, SegmentItem, StageSolvedPx]] = []
+    for seg in segments:
+        orig_w, orig_h = _read_card_png_size(seg.card_png_path)
+        box = solve_stage_layout_px(layout, orig_w, orig_h, canvas_w=canvas_w, canvas_h=canvas_h)
+        boxes.append(box)
+        card_entries.append((next_idx, seg, box))
+        next_idx += 1
+
+    chains: list[str] = [
+        f"[0:v]fps=24,scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,"
+        f"crop={canvas_w}:{canvas_h},setsar=1,format=yuv420p[bg]"
+    ]
+    curr_v = "bg"
+
+    # Overlay secondary B-roll video (with time-varying Y when auto-adjust pushes on tall cards)
+    if sub_idx is not None:
+        fallback_box = solve_stage_layout_px(layout, 920, 300, canvas_w=canvas_w, canvas_h=canvas_h)
+        sub_left = boxes[0].sub_left if boxes else fallback_box.sub_left
+
+        runs: list[tuple[float, int]] = []
+        for seg, box in zip(segments, boxes):
+            if runs and runs[-1][1] == box.sub_top:
+                runs[-1] = (seg.end_sec, box.sub_top)
+            else:
+                runs.append((seg.end_sec, box.sub_top))
+
+        if len(runs) <= 1:
+            sub_y_expr = str(runs[0][1] if runs else fallback_box.sub_top)
+        else:
+            nested = str(runs[-1][1])
+            for end_sec, y_val in reversed(runs[:-1]):
+                nested = f"if(lt(t,{end_sec:.3f}),{y_val},{nested})"
+            sub_y_expr = f"'{nested}'"
+
+        chains.append(
+            f"[{curr_v}][{sub_idx}:v]overlay=x={sub_left}:y={sub_y_expr}:shortest=1[v_with_sub]"
+        )
+        curr_v = "v_with_sub"
+
+    # Overlay each Threads comment card clamped strictly inside screen bounds
+    total_cards = len(card_entries)
+    for c_i, (inp_i, seg, box) in enumerate(card_entries):
+        scaled_lbl = f"card_s_{c_i}"
+        out_lbl = f"v_step_{c_i}"
+        chains.append(f"[{inp_i}:v]scale={box.card_w}:{box.card_h}:flags=lanczos[{scaled_lbl}]")
+        if c_i < total_cards - 1:
+            enable_expr = f"gte(t,{seg.start_sec:.3f})*lt(t,{seg.end_sec:.3f})"
+        else:
+            enable_expr = f"between(t,{seg.start_sec:.3f},{seg.end_sec:.3f})"
+        chains.append(
+            f"[{curr_v}][{scaled_lbl}]overlay="
+            f"x={box.card_left}:y={box.card_top}:"
+            f"eof_action=pass:enable='{enable_expr}'[{out_lbl}]"
+        )
+        curr_v = out_lbl
+
+    chains.append(f"[{curr_v}]format=yuv420p[vfinal]")
+    return chains, boxes
+
+
 def _run_ffmpeg_compositor(
     *,
     bg_video: Path,
@@ -384,52 +483,20 @@ def _run_ffmpeg_compositor(
         "-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(bg_video),
         "-i", str(master_audio_wav),
     ]
-    next_idx = 2
-    sub_idx: int | None = None
-    if sub_reel_mp4 is not None and sub_reel_mp4.exists():
+    has_sub_reel = sub_reel_mp4 is not None and sub_reel_mp4.exists()
+    if has_sub_reel:
         inputs += ["-i", str(sub_reel_mp4)]
-        sub_idx = next_idx
-        next_idx += 1
 
-    card_indices: list[tuple[int, SegmentItem]] = []
     for seg in segments:
         inputs += ["-loop", "1", "-t", f"{total_dur:.3f}", "-i", str(seg.card_png_path)]
-        card_indices.append((next_idx, seg))
-        next_idx += 1
 
-    chains: list[str] = [
-        f"[0:v]fps=24,scale={CANVAS_W}:{CANVAS_H}:force_original_aspect_ratio=increase,"
-        f"crop={CANVAS_W}:{CANVAS_H},setsar=1,format=yuv420p[bg]"
-    ]
-    curr_v = "bg"
-
-    # Overlay secondary B-roll video
-    if sub_idx is not None:
-        sub_cx = CANVAS_W * (layout.sub_x_pct / 100.0)
-        sub_cy = CANVAS_H * (layout.sub_y_pct / 100.0)
-        chains.append(
-            f"[{curr_v}][{sub_idx}:v]overlay=x={sub_cx:.1f}-w/2:y={sub_cy:.1f}-h/2:shortest=1[v_with_sub]"
-        )
-        curr_v = "v_with_sub"
-
-    # Overlay each Threads comment card on its exact [start_sec, end_sec] window
-    target_card_w = max(240, min(CANVAS_W - 24, int(round(880 * (layout.card_scale_pct / 100.0)))))
-    card_cx = CANVAS_W * (layout.card_x_pct / 100.0)
-    card_cy = CANVAS_H * (layout.card_y_pct / 100.0)
-
-    for c_i, (inp_i, seg) in enumerate(card_indices):
-        scaled_lbl = f"card_s_{c_i}"
-        out_lbl = f"v_step_{c_i}"
-        chains.append(f"[{inp_i}:v]scale={target_card_w}:-1:flags=lanczos[{scaled_lbl}]")
-        enable_expr = f"between(t,{seg.start_sec:.3f},{seg.end_sec:.3f})"
-        chains.append(
-            f"[{curr_v}][{scaled_lbl}]overlay="
-            f"x={card_cx:.1f}-w/2:y={card_cy:.1f}-h/2:"
-            f"eof_action=pass:enable='{enable_expr}'[{out_lbl}]"
-        )
-        curr_v = out_lbl
-
-    chains.append(f"[{curr_v}]format=yuv420p[vfinal]")
+    chains, _ = _build_compositor_filter_graph(
+        segments,
+        layout,
+        has_sub_reel=has_sub_reel,
+        canvas_w=CANVAS_W,
+        canvas_h=CANVAS_H,
+    )
 
     use_gpu = prefer_nvenc and nvenc_available()
     vcodec = (

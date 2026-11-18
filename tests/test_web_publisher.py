@@ -1782,5 +1782,519 @@ class TestTTSResilienceAndCache(unittest.TestCase):
             self.assertTrue(segs[1].audio_wav_path.endswith("01_cmt_01.wav"))
 
 
+class TestYouTubeBrandAccountSwitching(unittest.TestCase):
+    def test_publisher_passes_channel_handle_and_name_to_youtube_upload_config(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from threadstudio.services.publisher import PublishRequest, publish_to_channels
+        from uploaders.multi_uploader import map_to_youtube
+
+        weird_lab = SocialChannel(
+            platform="youtube",
+            account_id="UCcsIJZX8rKdQNdU1mm6NN9Q",
+            display_name="Weird Lab",
+            profile_id="64994c70-64b3-4946-9353-f586134a79fe",
+            provider_id="camoufox",
+            handle="@WeirdLabx",
+        )
+        captured_cfgs = []
+
+        class FakeProvider:
+            def run_in_session(self, _profile_id, fn, **_kwargs):
+                return fn(MagicMock())
+
+        def fake_run_multi(_ctx, cfg):
+            captured_cfgs.append(cfg)
+            return {
+                "youtube": {
+                    "ok": True,
+                    "result": {"video_link": "https://youtu.be/abc123", "visibility": "PRIVATE"},
+                }
+            }
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("threadstudio.services.publisher.get_provider", return_value=FakeProvider()),
+            patch(
+                "threadstudio.services.publisher._import_multi_uploader",
+                side_effect=lambda: (
+                    __import__("uploaders.multi_uploader", fromlist=["UnifiedPostConfig"]).UnifiedPostConfig,
+                    fake_run_multi,
+                ),
+            ),
+        ):
+            vid = Path(tmp) / "short.mp4"
+            vid.write_bytes(b"fake-mp4")
+            req = PublishRequest(video_path=str(vid), title="Test WeirdLabx", visibility="PRIVATE")
+            res = publish_to_channels([weird_lab], req)
+
+        self.assertEqual(len(res), 1)
+        self.assertTrue(res[0].ok)
+        self.assertEqual(len(captured_cfgs), 1)
+        ucfg = captured_cfgs[0]
+        self.assertEqual(ucfg.youtube_channel_id, "UCcsIJZX8rKdQNdU1mm6NN9Q")
+        self.assertEqual(ucfg.youtube_channel_handle, "@WeirdLabx")
+        self.assertEqual(ucfg.youtube_channel_name, "Weird Lab")
+
+        yt_cfg = map_to_youtube(ucfg)
+        self.assertEqual(yt_cfg.channel_id, "UCcsIJZX8rKdQNdU1mm6NN9Q")
+        self.assertEqual(yt_cfg.channel_handle, "@WeirdLabx")
+        self.assertEqual(yt_cfg.channel_name, "Weird Lab")
+
+    def test_detect_mismatch_and_switch_brand_account_by_handle(self) -> None:
+        from uploaders.youtube_uploader import (
+            UploadConfig,
+            _switch_youtube_channel,
+            _wait_studio_ready_or_detect_mismatch,
+        )
+
+        class FakeLocator:
+            def __init__(self, page: "FakePage", kind: str, idx: int = 0) -> None:
+                self._page = page
+                self._kind = kind
+                self._idx = idx
+
+            @property
+            def first(self) -> "FakeLocator":
+                if self._kind in ("item_selected", "item_opt"):
+                    return self
+                return FakeLocator(self._page, self._kind, 0)
+
+            def nth(self, idx: int) -> "FakeLocator":
+                return FakeLocator(self._page, self._kind, idx)
+
+            def count(self) -> int:
+                if self._kind == "items":
+                    return len(self._page.accounts) if self._page.switch_menu_open else 0
+                if self._kind in ("create", "avatar", "menu", "switch_item", "item_opt"):
+                    return 1 if self.is_visible() else 0
+                if self._kind == "item_selected":
+                    return 1 if self.is_visible() else 0
+                return 0
+
+            def is_visible(self) -> bool:
+                p = self._page
+                if self._kind == "create":
+                    return "studio.youtube.com" in p.url and p.active_channel_id == p.studio_target_id
+                if self._kind == "avatar":
+                    return "www.youtube.com" in p.url
+                if self._kind == "menu":
+                    return p.menu_open
+                if self._kind == "switch_item":
+                    return p.menu_open
+                if self._kind == "items":
+                    return p.switch_menu_open and len(p.accounts) > 0
+                if self._kind == "item_selected":
+                    return p.switch_menu_open and p.accounts[self._idx]["channel_id"] == p.active_channel_id
+                if self._kind == "item_opt":
+                    return p.switch_menu_open
+                return False
+
+            def wait_for(self, state: str = "visible", timeout: int = 5000) -> None:
+                if state == "visible" and not self.is_visible():
+                    raise TimeoutError(f"Locator {self._kind} not visible")
+
+            def click(self, **_kwargs) -> None:
+                p = self._page
+                if self._kind == "avatar":
+                    p.menu_open = True
+                elif self._kind == "switch_item":
+                    p.switch_menu_open = True
+                elif self._kind == "item_opt":
+                    p.active_channel_id = p.accounts[self._idx]["channel_id"]
+                    p.menu_open = False
+                    p.switch_menu_open = False
+                    p.url = "https://www.youtube.com/"
+
+            def locator(self, sel: str) -> "FakeLocator":
+                if "has-secondary" in sel:
+                    return FakeLocator(self._page, "switch_item")
+                if "yt-icon#selected" in sel:
+                    return FakeLocator(self._page, "item_selected", self._idx)
+                if 'role="option"' in sel:
+                    return FakeLocator(self._page, "item_opt", self._idx)
+                return FakeLocator(self._page, "none")
+
+            def evaluate(self, _script: str):
+                acc = self._page.accounts[self._idx]
+                return {
+                    "title": acc["name"],
+                    "text": f"{acc['name']}\n{acc['handle']}\n{acc['subs']}",
+                    "dataJson": "{}",
+                }
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.url = ""
+                self.active_channel_id = "UC86mVBPsYeNdVe0Ngc-j47w"  # Currently on Prompt Box!
+                self.studio_target_id = ""
+                self.menu_open = False
+                self.switch_menu_open = False
+                self.accounts = [
+                    {
+                        "channel_id": "UC86mVBPsYeNdVe0Ngc-j47w",
+                        "name": "Prompt Box",
+                        "handle": "@PromptBoxx",
+                        "subs": "12 subscribers",
+                    },
+                    {
+                        "channel_id": "UCcsIJZX8rKdQNdU1mm6NN9Q",
+                        "name": "Weird Lab",
+                        "handle": "@WeirdLabx",
+                        "subs": "5 subscribers",
+                    },
+                ]
+
+            def goto(self, url: str, **_kwargs) -> None:
+                self.url = url
+                self.menu_open = False
+                self.switch_menu_open = False
+                if "/channel/" in url:
+                    self.studio_target_id = url.rsplit("/channel/", 1)[-1]
+
+            def locator(self, sel: str) -> FakeLocator:
+                if 'aria-label="Create"' in sel:
+                    return FakeLocator(self, "create")
+                if "button#avatar-btn" in sel:
+                    return FakeLocator(self, "avatar")
+                if "ytd-multi-page-menu-renderer" in sel:
+                    return FakeLocator(self, "menu")
+                if "ytd-account-item-renderer" in sel:
+                    return FakeLocator(self, "items")
+                return FakeLocator(self, "none")
+
+            def evaluate(self, _script: str):
+                # Studio shows permission mismatch when active Brand Account != requested channel
+                if "studio.youtube.com" in self.url and self.active_channel_id != self.studio_target_id:
+                    return True
+                return False
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+        page = FakePage()
+        cfg = UploadConfig(
+            channel_id="UCcsIJZX8rKdQNdU1mm6NN9Q",
+            video_path="/tmp/fake.mp4",
+            channel_handle="@WeirdLabx",
+            channel_name="Weird Lab",
+        )
+
+        # 1. Opening Weird Lab while session is on Prompt Box detects mismatch quickly (returns False)
+        page.goto(f"https://studio.youtube.com/channel/{cfg.channel_id}")
+        self.assertFalse(_wait_studio_ready_or_detect_mismatch(page, cfg.channel_id, timeout_ms=5000))
+
+        # 2. _switch_youtube_channel switches active Brand Account to @WeirdLabx and reopens Studio
+        switched = _switch_youtube_channel(page, cfg)
+        self.assertTrue(switched)
+        self.assertEqual(page.active_channel_id, "UCcsIJZX8rKdQNdU1mm6NN9Q")
+        self.assertEqual(page.url, "https://studio.youtube.com/channel/UCcsIJZX8rKdQNdU1mm6NN9Q")
+        self.assertTrue(_wait_studio_ready_or_detect_mismatch(page, cfg.channel_id, timeout_ms=3000))
+
+
+class TestDynamicStageSolverAndCompositor(unittest.TestCase):
+    def test_stage_solver_clamps_card_and_pushes_sub_video_only_on_collision(self) -> None:
+        from threadstudio.core.models import (
+            STAGE_SAFE_BOTTOM_PCT,
+            STAGE_SAFE_TOP_PCT,
+            STAGE_SNAP_GAP_PCT,
+            LayoutConfig,
+            solve_stage_layout_pct,
+            solve_stage_layout_px,
+        )
+
+        # 1. Short comment card: stays around card_y_pct=28, sub_video stays stationary at sub_y_pct=64
+        cfg = LayoutConfig(
+            card_x_pct=50.0,
+            card_y_pct=28.0,
+            card_scale_pct=108.0,
+            sub_enabled=True,
+            sub_auto_adjust=True,
+            sub_x_pct=50.0,
+            sub_y_pct=64.0,
+            sub_w_pct=86.0,
+            sub_h_pct=26.0,
+        )
+        short = solve_stage_layout_pct(cfg, card_h_pct=16.0)
+        self.assertFalse(short.sub_pushed)
+        self.assertAlmostEqual(short.card_top_pct, 20.0, places=2)
+        self.assertAlmostEqual(short.sub_top_pct, 51.0, places=2)  # 64 - 26/2
+
+        # 2. Tall root post card (card_h_pct=60): desired top (28 - 30 = -2%) hits top border -> clamps to SAFE_TOP (2%)
+        #    and pushes bottom to 62%, colliding with sub_video (51%) -> sub_video docks at 62 + 1.25 = 63.25%!
+        tall = solve_stage_layout_pct(cfg, card_h_pct=60.0)
+        self.assertTrue(tall.sub_pushed)
+        self.assertAlmostEqual(tall.card_top_pct, STAGE_SAFE_TOP_PCT, places=2)
+        self.assertAlmostEqual(tall.sub_top_pct, 60.0 + STAGE_SAFE_TOP_PCT + STAGE_SNAP_GAP_PCT, places=2)
+        self.assertLessEqual(tall.sub_top_pct + tall.sub_h_pct, 100.0 - STAGE_SAFE_BOTTOM_PCT + 1e-6)
+
+        # 3. With sub_auto_adjust=False: card still clamps inside screen, but sub_video stays fixed at 51%
+        cfg_fixed = LayoutConfig(**{**cfg.to_dict(), "sub_auto_adjust": False})
+        tall_fixed = solve_stage_layout_pct(cfg_fixed, card_h_pct=60.0)
+        self.assertFalse(tall_fixed.sub_pushed)
+        self.assertAlmostEqual(tall_fixed.card_top_pct, STAGE_SAFE_TOP_PCT, places=2)
+        self.assertAlmostEqual(tall_fixed.sub_top_pct, 51.0, places=2)
+
+        # 4. Sub-video placed intentionally ABOVE a bottom comment card must NOT be teleported downward
+        cfg_sub_top = LayoutConfig(
+            card_x_pct=50.0,
+            card_y_pct=78.0,
+            sub_enabled=True,
+            sub_auto_adjust=True,
+            sub_x_pct=50.0,
+            sub_y_pct=22.0,
+            sub_w_pct=86.0,
+            sub_h_pct=24.0,
+        )
+        above = solve_stage_layout_pct(cfg_sub_top, card_h_pct=18.0)
+        self.assertFalse(above.sub_pushed)
+        self.assertAlmostEqual(above.sub_top_pct, 10.0, places=2)
+
+        # 5. Pixel solver produces even yuv420p-safe dimensions & stays within 1080x1920
+        px = solve_stage_layout_px(cfg, orig_card_w=920, orig_card_h=2400)  # oversized card auto-fits
+        self.assertEqual(px.card_w % 2, 0)
+        self.assertEqual(px.card_h % 2, 0)
+        self.assertEqual(px.sub_w % 2, 0)
+        self.assertEqual(px.sub_h % 2, 0)
+        self.assertGreaterEqual(px.card_top, 0)
+        self.assertLessEqual(px.card_top + px.card_h, 1920)
+        self.assertLessEqual(px.sub_top + px.sub_h, 1920)
+
+    def test_ffmpeg_compositor_builds_dynamic_sub_y_timeline_expression(self) -> None:
+        from PIL import Image
+        import subprocess
+        from threadstudio.core.ffmpeg_utils import get_ffmpeg_cmd
+        from threadstudio.render.ffmpeg_compositor import _build_compositor_filter_graph
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cards_dir = Path(tmp)
+            tall_png = cards_dir / "00_root.png"
+            short1_png = cards_dir / "01_cmt1.png"
+            short2_png = cards_dir / "02_cmt2.png"
+
+            Image.new("RGBA", (920, 1180), (255, 255, 255, 255)).save(tall_png)
+            Image.new("RGBA", (920, 260), (255, 255, 255, 255)).save(short1_png)
+            Image.new("RGBA", (920, 260), (255, 255, 255, 255)).save(short2_png)
+
+            segs = [
+                SegmentItem(
+                    seg_id="root",
+                    is_root_post=True,
+                    username="u0",
+                    card_png_path=str(tall_png),
+                    start_sec=0.0,
+                    end_sec=4.5,
+                ),
+                SegmentItem(
+                    seg_id="c1",
+                    is_root_post=False,
+                    username="u1",
+                    card_png_path=str(short1_png),
+                    start_sec=4.5,
+                    end_sec=8.0,
+                ),
+                SegmentItem(
+                    seg_id="c2",
+                    is_root_post=False,
+                    username="u2",
+                    card_png_path=str(short2_png),
+                    start_sec=8.0,
+                    end_sec=11.2,
+                ),
+            ]
+            layout = LayoutConfig(sub_enabled=True, sub_auto_adjust=True)
+            chains, boxes = _build_compositor_filter_graph(segs, layout, has_sub_reel=True)
+
+            # Segment 0 (tall) pushes sub_top down; segments 1 & 2 (short) coalesce into one resting run
+            self.assertTrue(boxes[0].sub_pushed)
+            self.assertFalse(boxes[1].sub_pushed)
+            self.assertGreater(boxes[0].sub_top, boxes[1].sub_top)
+            self.assertEqual(boxes[1].sub_top, boxes[2].sub_top)
+
+            joined = ";".join(chains)
+            expected_expr = f"y='if(lt(t,4.500),{boxes[0].sub_top},{boxes[1].sub_top})'"
+            self.assertIn(expected_expr, joined)
+
+            # Verify real FFmpeg parses and executes the generated filter_complex without syntax error
+            ffmpeg_bin = get_ffmpeg_cmd()
+            probe = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=1080x1920:d=0.2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=stereo:d=0.2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c=blue:s={boxes[0].sub_w}x{boxes[0].sub_h}:d=0.2",
+                    "-loop",
+                    "1",
+                    "-t",
+                    "0.2",
+                    "-i",
+                    str(tall_png),
+                    "-loop",
+                    "1",
+                    "-t",
+                    "0.2",
+                    "-i",
+                    str(short1_png),
+                    "-loop",
+                    "1",
+                    "-t",
+                    "0.2",
+                    "-i",
+                    str(short2_png),
+                    "-filter_complex",
+                    joined,
+                    "-map",
+                    "[vfinal]",
+                    "-frames:v",
+                    "2",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(probe.returncode, 0, msg=probe.stderr)
+
+
+class TestGeneratedVideoCoverArtAPI(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.output_dir = root / "output"
+        self.upload_store = UploadStore(
+            upload_dir=root / "uploads",
+            output_dir=self.output_dir,
+            thumbnail_dir=root / "thumbs",
+        )
+        self.settings = AppSettings(output_root=str(self.output_dir))
+        self.job_manager = JobManager(store_path=root / "web_jobs.json", max_concurrent_jobs=1)
+        self.gen_manager = GenerationManager(
+            self.settings,
+            store_path=root / "web_gen_jobs.json",
+            emit_event=self.job_manager.emit_event,
+            upload_store=self.upload_store,
+        )
+        dist_dir = root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        (dist_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+        return create_app(
+            settings=self.settings,
+            channel_store=ChannelStore(path=root / "channels.json"),
+            upload_store=self.upload_store,
+            job_manager=self.job_manager,
+            generation_manager=self.gen_manager,
+            dist_dir=dist_dir,
+            register_default_providers=False,
+        )
+
+    async def tearDownAsync(self) -> None:
+        self.gen_manager._pipeline._executor.shutdown(wait=False)
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    async def test_generated_videos_cover_thumbnail_auto_override_and_video_fallback(self) -> None:
+        import json
+        from PIL import Image
+
+        # 1. Video WITH root & comment thumbnails -> auto-picks root thumbnail as thumbnail_url
+        with_img_dir = self.output_dir / "threads-with-img"
+        cache_dir = with_img_dir / "media-cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        mp4_a = with_img_dir / "co_anh.mp4"
+        mp4_a.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+        root_img = cache_dir / "root_img_0.jpg"
+        cmt_img = cache_dir / "cmt_01_img_0.jpg"
+        Image.new("RGB", (600, 900), (220, 50, 50)).save(root_img, format="JPEG")
+        Image.new("RGB", (600, 900), (50, 220, 50)).save(cmt_img, format="JPEG")
+        (with_img_dir / "content-reviewed.json").write_text(
+            json.dumps(
+                [
+                    {"seg_id": "c1", "is_root_post": False, "username": "u1", "enabled": True, "image_locals": [str(cmt_img)]},
+                    {"seg_id": "root", "is_root_post": True, "username": "op", "enabled": True, "image_locals": [str(root_img)]},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (with_img_dir / "co_anh.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "id": "vid-a",
+                    "title": "Bài có ảnh",
+                    "video_rel_path": "threads-with-img/co_anh.mp4",
+                    "publish_status": "pending",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Video WITHOUT any post/comment image -> thumbnail_url is empty (UI falls back to <video>)
+        no_img_dir = self.output_dir / "threads-no-img"
+        no_img_dir.mkdir(parents=True, exist_ok=True)
+        mp4_b = no_img_dir / "khong_anh.mp4"
+        mp4_b.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+        (no_img_dir / "content-reviewed.json").write_text(
+            json.dumps([{"seg_id": "root", "is_root_post": True, "username": "op", "enabled": True, "image_locals": []}]),
+            encoding="utf-8",
+        )
+        (no_img_dir / "khong_anh.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "id": "vid-b",
+                    "title": "Bài thuần chữ",
+                    "video_rel_path": "threads-no-img/khong_anh.mp4",
+                    "publish_status": "pending",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        resp = await self.client.get("/api/generated-videos")
+        self.assertEqual(resp.status, 200)
+        by_id = {v["id"]: v for v in (await resp.json())["videos"]}
+        self.assertIn("root_img_0.jpg", by_id["vid-a"]["selected_thumbnail_id"])
+        self.assertTrue(by_id["vid-a"]["thumbnail_url"].startswith("/api/thumbnails/preview?thumbnail_id="))
+        self.assertIsNone(by_id["vid-b"]["selected_thumbnail_id"])
+        self.assertEqual(by_id["vid-b"]["thumbnail_url"], "")
+
+        # 3. Selecting the 2nd comment thumbnail updates sidecar and cover art URL
+        cmt_tid = "out:threads-with-img/media-cache/cmt_01_img_0.jpg"
+        put_resp = await self.client.put(
+            "/api/generated-videos/thumbnail",
+            json={
+                "video_rel_path": "threads-with-img/co_anh.mp4",
+                "thumbnail_id": cmt_tid,
+            },
+        )
+        self.assertEqual(put_resp.status, 200)
+        put_data = await put_resp.json()
+        self.assertEqual(put_data["selected_thumbnail_id"], cmt_tid)
+        self.assertIn("cmt_01_img_0.jpg", put_data["thumbnail_url"])
+
+        # 4. Explicitly clearing thumbnail ("") switches video back to empty thumbnail_url (<video> fallback)
+        clr_resp = await self.client.put(
+            "/api/generated-videos/thumbnail",
+            json={
+                "video_rel_path": "threads-with-img/co_anh.mp4",
+                "thumbnail_id": "",
+            },
+        )
+        self.assertEqual(clr_resp.status, 200)
+        self.assertEqual((await clr_resp.json())["thumbnail_url"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

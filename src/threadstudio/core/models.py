@@ -50,6 +50,13 @@ STAGE_LABELS_VI: dict[str, str] = {
 }
 
 
+STAGE_SAFE_X_PCT: float = 1.5
+STAGE_SAFE_TOP_PCT: float = 2.0
+STAGE_SAFE_BOTTOM_PCT: float = 2.0
+STAGE_SNAP_GAP_PCT: float = 1.25
+STAGE_BASE_CARD_W_RATIO: float = 880.0 / 1080.0
+
+
 @dataclass
 class LayoutConfig:
     """Normalized percentage coordinates on a 1080x1920 (9:16) canvas."""
@@ -64,6 +71,7 @@ class LayoutConfig:
 
     # Secondary B-Roll / Meme Video
     sub_enabled: bool = True
+    sub_auto_adjust: bool = True
     sub_x_pct: float = 50.0
     sub_y_pct: float = 64.0
     sub_w_pct: float = 86.0
@@ -78,6 +86,160 @@ class LayoutConfig:
     def from_dict(cls, data: dict[str, Any]) -> LayoutConfig:
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**valid)
+
+
+@dataclass(frozen=True)
+class StageSolvedPct:
+    """Resolved percentage bounding boxes on a 9:16 stage after clamping and collision-push."""
+
+    card_left_pct: float
+    card_top_pct: float
+    card_w_pct: float
+    card_h_pct: float
+    sub_left_pct: float
+    sub_top_pct: float
+    sub_w_pct: float
+    sub_h_pct: float
+    sub_pushed: bool
+
+
+@dataclass(frozen=True)
+class StageSolvedPx:
+    """Resolved pixel bounding boxes on a 1080x1920 (or custom 9:16) canvas."""
+
+    card_left: int
+    card_top: int
+    card_w: int
+    card_h: int
+    sub_left: int
+    sub_top: int
+    sub_w: int
+    sub_h: int
+    sub_pushed: bool
+
+
+def _clamp_float(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def solve_stage_layout_pct(
+    layout: LayoutConfig,
+    *,
+    card_h_pct: float | None = None,
+    card_aspect_h_over_w: float | None = None,
+) -> StageSolvedPct:
+    """Solve 9:16 stage positions with card screen-bounds clamping & Mode-1 secondary collision push."""
+    max_w_pct = 100.0 - 2.0 * STAGE_SAFE_X_PCT
+    max_h_pct = 100.0 - STAGE_SAFE_TOP_PCT - STAGE_SAFE_BOTTOM_PCT
+
+    raw_card_w_pct = _clamp_float(
+        STAGE_BASE_CARD_W_RATIO * float(layout.card_scale_pct),
+        22.2222,
+        max_w_pct,
+    )
+    if card_h_pct is not None:
+        raw_card_h_pct = max(4.0, float(card_h_pct))
+    else:
+        aspect = max(0.05, float(card_aspect_h_over_w if card_aspect_h_over_w is not None else 0.32))
+        raw_card_h_pct = raw_card_w_pct * (9.0 / 16.0) * aspect
+
+    if raw_card_h_pct > max_h_pct:
+        fit_ratio = max_h_pct / raw_card_h_pct
+        final_card_w_pct = max(15.0, raw_card_w_pct * fit_ratio)
+        final_card_h_pct = max_h_pct
+    else:
+        final_card_w_pct = raw_card_w_pct
+        final_card_h_pct = raw_card_h_pct
+
+    # Priority 1: Card stays inside screen bounds; hitting top pushes bottom downward
+    card_left_pct = _clamp_float(
+        float(layout.card_x_pct) - final_card_w_pct / 2.0,
+        STAGE_SAFE_X_PCT,
+        100.0 - STAGE_SAFE_X_PCT - final_card_w_pct,
+    )
+    card_top_pct = _clamp_float(
+        float(layout.card_y_pct) - final_card_h_pct / 2.0,
+        STAGE_SAFE_TOP_PCT,
+        100.0 - STAGE_SAFE_BOTTOM_PCT - final_card_h_pct,
+    )
+    card_bottom_pct = card_top_pct + final_card_h_pct
+
+    # Priority 2: Secondary video stays at user Y% unless collided from above (Mode 1)
+    sub_w_pct = _clamp_float(float(layout.sub_w_pct), 10.0, max_w_pct)
+    sub_h_pct = _clamp_float(float(layout.sub_h_pct), 8.0, max_h_pct)
+    sub_left_pct = _clamp_float(
+        float(layout.sub_x_pct) - sub_w_pct / 2.0,
+        STAGE_SAFE_X_PCT,
+        100.0 - STAGE_SAFE_X_PCT - sub_w_pct,
+    )
+    desired_sub_top_pct = _clamp_float(
+        float(layout.sub_y_pct) - sub_h_pct / 2.0,
+        STAGE_SAFE_TOP_PCT,
+        100.0 - STAGE_SAFE_BOTTOM_PCT - sub_h_pct,
+    )
+
+    horiz_overlap = (card_left_pct < sub_left_pct + sub_w_pct) and (
+        card_left_pct + final_card_w_pct > sub_left_pct
+    )
+    vert_collision = (card_top_pct <= desired_sub_top_pct + sub_h_pct) and (
+        card_bottom_pct + STAGE_SNAP_GAP_PCT > desired_sub_top_pct
+    )
+
+    if layout.sub_enabled and layout.sub_auto_adjust and horiz_overlap and vert_collision:
+        pushed_top_pct = card_bottom_pct + STAGE_SNAP_GAP_PCT
+        max_sub_top_pct = max(STAGE_SAFE_TOP_PCT, 100.0 - STAGE_SAFE_BOTTOM_PCT - sub_h_pct)
+        sub_top_pct = min(pushed_top_pct, max_sub_top_pct)
+        sub_pushed = sub_top_pct > desired_sub_top_pct + 0.05
+    else:
+        sub_top_pct = desired_sub_top_pct
+        sub_pushed = False
+
+    return StageSolvedPct(
+        card_left_pct=card_left_pct,
+        card_top_pct=card_top_pct,
+        card_w_pct=final_card_w_pct,
+        card_h_pct=final_card_h_pct,
+        sub_left_pct=sub_left_pct,
+        sub_top_pct=sub_top_pct,
+        sub_w_pct=sub_w_pct,
+        sub_h_pct=sub_h_pct,
+        sub_pushed=sub_pushed,
+    )
+
+
+def solve_stage_layout_px(
+    layout: LayoutConfig,
+    orig_card_w: int,
+    orig_card_h: int,
+    *,
+    canvas_w: int = 1080,
+    canvas_h: int = 1920,
+) -> StageSolvedPx:
+    """Convert solved percentage layout into even-sized pixel coordinates for FFmpeg yuv420p."""
+    aspect = float(max(1, orig_card_h)) / float(max(1, orig_card_w))
+    pct = solve_stage_layout_pct(layout, card_aspect_h_over_w=aspect)
+
+    card_w = max(64, int(round(canvas_w * pct.card_w_pct / 100.0)) & ~1)
+    card_h = max(32, int(round(canvas_h * pct.card_h_pct / 100.0)) & ~1)
+    sub_w = max(64, int(round(canvas_w * pct.sub_w_pct / 100.0)) & ~1)
+    sub_h = max(64, int(round(canvas_h * pct.sub_h_pct / 100.0)) & ~1)
+
+    card_left = max(0, min(canvas_w - card_w, int(round(canvas_w * pct.card_left_pct / 100.0))))
+    card_top = max(0, min(canvas_h - card_h, int(round(canvas_h * pct.card_top_pct / 100.0))))
+    sub_left = max(0, min(canvas_w - sub_w, int(round(canvas_w * pct.sub_left_pct / 100.0))))
+    sub_top = max(0, min(canvas_h - sub_h, int(round(canvas_h * pct.sub_top_pct / 100.0))))
+
+    return StageSolvedPx(
+        card_left=card_left,
+        card_top=card_top,
+        card_w=card_w,
+        card_h=card_h,
+        sub_left=sub_left,
+        sub_top=sub_top,
+        sub_w=sub_w,
+        sub_h=sub_h,
+        sub_pushed=pct.sub_pushed,
+    )
 
 
 @dataclass

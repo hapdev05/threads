@@ -15,6 +15,7 @@ import {
   resumeGenerateJob,
   retryPublishJob,
   submitPublishJob,
+  updateGeneratedVideoThumbnail,
 } from "./api/client";
 import { AccountsPage } from "./components/AccountsPage";
 import { ChannelSelector } from "./components/ChannelSelector";
@@ -156,7 +157,30 @@ export function App() {
       .then((list) => {
         if (cancelled) return;
         setAvailableThumbnails(list);
-        setThumbnail(list.length > 0 ? list[0] : null);
+        const matchedGen = generatedVideos.find(
+          (gv) => gv.video_rel_path === selectedVideo.source_id
+        );
+        const savedTid = matchedGen?.selected_thumbnail_id;
+        if (savedTid === "") {
+          setThumbnail(null);
+        } else if (savedTid) {
+          const foundInList = list.find((t) => t.thumbnail_id === savedTid);
+          if (foundInList) {
+            setThumbnail(foundInList);
+          } else if (matchedGen?.thumbnail_url) {
+            setThumbnail({
+              thumbnail_id: savedTid,
+              filename: "thumbnail-da-chon.jpg",
+              size_bytes: 0,
+              preview_url: matchedGen.thumbnail_url,
+              label: "Ảnh bìa đã chọn",
+            });
+          } else {
+            setThumbnail(list.length > 0 ? list[0] : null);
+          }
+        } else {
+          setThumbnail(list.length > 0 ? list[0] : null);
+        }
       })
       .catch(() => {
         if (cancelled) return;
@@ -587,7 +611,15 @@ export function App() {
               onChangeVisibility={setVisibility}
               onChangePublishAt={setPublishAt}
               onChangeDryRun={setDryRun}
-              onChangeThumbnail={setThumbnail}
+              onChangeThumbnail={(nextThumb) => {
+                setThumbnail(nextThumb);
+                if (selectedVideo?.source_type === "output") {
+                  void updateGeneratedVideoThumbnail(
+                    selectedVideo.source_id,
+                    nextThumb?.thumbnail_id ?? ""
+                  ).catch(() => {});
+                }
+              }}
               onApplyPreset={handleApplyPreset}
               onSavePreset={handleSavePreset}
               onSubmit={() => void handleSubmit()}
