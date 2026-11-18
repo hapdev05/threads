@@ -164,10 +164,20 @@ python run_studio.py
 
 ```text
 threadstudio/
-├── run_studio.py                         # Entrypoint khởi chạy nhanh ứng dụng Desktop
+├── run_studio.py                         # Entrypoint khởi chạy ứng dụng Desktop (PyQt6 / Fluent Blue)
+├── run_web_publisher.py                  # Entrypoint khởi chạy Standalone Web Portal (React + aiohttp, cổng 8081)
 ├── pyproject.toml                        # Khai báo package & dependencies chuẩn PEP 621
 ├── PRODUCT.md / DESIGN.md                # Đặc tả sản phẩm & ngôn ngữ thiết kế Operate UI
-├── docs/assets/                          # Ảnh chụp giao diện thực tế & banner showcase
+├── docs/
+│   ├── ACCOUNTS_AND_PUBLISHING_ARCHITECTURE.md  # Kiến trúc Đa Browser Provider, Quét Kênh & Uploaders
+│   ├── WEB_PUBLISHER_PORTAL.md                  # Kiến trúc Web Portal, Quota Cooldown & Smart Retry
+│   └── assets/                                  # Ảnh chụp giao diện thực tế & banner showcase
+├── uploaders/                            # Bộ Playwright automation không phụ thuộc ngôn ngữ (VI/EN)
+│   ├── channel_scanner.py                # Quét đa kênh YouTube & TikTok trên mỗi BrowserContext
+│   ├── youtube_uploader.py               # Uploader YouTube Studio (bắt sớm Daily Upload Limit)
+│   ├── tiktok_uploader.py                # Uploader TikTok Studio (tự xử lý modal/tutorial/cover)
+│   └── multi_uploader.py                 # Điều phối & ánh xạ tham số chung sang YouTube + TikTok
+├── web/                                  # Giao diện React 19 + TypeScript cho Web Studio & Publisher Portal
 ├── assets/sample_media/                  # Kho tài nguyên mẫu (bg_grid, sub_videos, bgm, sfx)
 ├── src/threadstudio/
 │   ├── app.py                            # Khởi tạo QApplication, ThemeManager & FluentWindow

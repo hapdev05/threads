@@ -72,6 +72,9 @@ Tùy chọn CLI:
 ================================================================================
 - Với video Shorts (dọc), YouTube Studio Web thường không hiển thị ô upload custom
   thumbnail; script đã có kiểm tra an toàn để không bị lỗi nếu `thumbnail_path` được truyền.
+- Khi kênh đạt giới hạn tải lên hằng ngày (`.error-short` / `.error-details`), script tự
+  động bấm đóng `ytcp-uploads-dialog` để dọn sạch phiên trình duyệt rồi raise `RuntimeError`
+  ngay lập tức để tầng dịch vụ phân loại `quota_exceeded`.
 - Không chạy đồng thời 2 tiến trình dùng chung 1 thư mục `--user-data-dir`.
 """
 

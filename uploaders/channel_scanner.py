@@ -51,9 +51,18 @@ Cách 3 — Chỉ quét 1 nền tảng (youtube hoặc tiktok):
     --platforms youtube \\
     --cdp-url http://localhost:9222
 
-Cách 4 — Import trực tiếp trong Python:
-  from uploaders.channel_scanner import scan_all_channels
-  data = scan_all_channels(cdp_url="http://localhost:9222")
+Cách 4 — Import trực tiếp trong Python (CLI hoặc BrowserContext từ Camoufox/Donut):
+  from uploaders.channel_scanner import scan_all_channels, scan_channels_in_context
+  data = scan_channels_in_context(context, platforms=("youtube", "tiktok"))
+
+================================================================================
+4. XỬ LÝ CÁC TRẠNG THÁI BIÊN THỰC TẾ
+================================================================================
+- TikTok chưa đăng nhập: Phân biệt `<a data-e2e="nav-profile" href="/@">` (rỗng username)
+  với `/@<username>` thật để thoát nhanh ~2.5s không bị treo timeout.
+- YouTube kênh mới tạo / chưa tạo kênh: Tự đóng modal chào mừng Studio lần đầu
+  (`ytcp-warm-welcome-dialog`), điều hướng thẳng qua `href` tới `/editing/profile`,
+  và bỏ qua an toàn nếu tài khoản mở hộp thoại `ytcp-channel-creation-dialog`.
 """
 
 from __future__ import annotations

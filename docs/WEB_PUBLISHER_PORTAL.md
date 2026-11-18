@@ -92,7 +92,7 @@ social_media_poster/
 | Method & Path | Mô tả | Payload / Response chính |
 |---|---|---|
 | `GET /api/health` | Trạng thái server, providers & `browser_headless` | `{ ok, providers, supported_platforms, browser_headless }` |
-| `GET /api/channels` | Danh sách kênh từ `ChannelStore` (tự reload khi file đổi) | `{ channels: [...], supported_platforms: ["tiktok", "youtube"] }` |
+| `GET /api/channels` | Danh sách kênh từ `ChannelStore` (kèm cờ `quota_exhausted` 24h) | `{ channels: [..., { quota_exhausted, quota_exhausted_at }], supported_platforms }` |
 | `GET /api/outputs` | Liệt kê file `.mp4` có sẵn trong `output/` | `{ files: [StoredVideo] }` |
 | `POST /api/uploads` | Stream multipart upload video vào `user_data/web_uploads/` | `201 { upload_id, filename, size_bytes, video }` |
 | `GET /api/media/preview` | Stream video preview (hỗ trợ HTTP Range cho `<video>`) | `video/mp4` |
@@ -105,8 +105,8 @@ social_media_poster/
 | `GET /api/generated-videos` | Quét các cặp `.mp4` + `.json` sidecar cho Video Grid | `{ videos: [GeneratedVideoItem] }` |
 | `GET /api/jobs` | Danh sách lịch sử & hàng đợi job đăng bài | `{ jobs: [PublishJob] }` |
 | `POST /api/publish` | Tạo job đăng bài bất đồng bộ (tự tách hashtags theo dấu `,`) | `202 { job: PublishJob }` |
-| `POST /api/jobs/{id}/retry` | Đăng lại các kênh bị lỗi của job `{id}` (tự khôi phục file path) | `202 { job: PublishJob }` |
-| `GET /api/jobs/events` | Luồng SSE realtime (`snapshot`, `job_*`, `gen_job_*`, `generated_videos_updated`) | `text/event-stream` |
+| `POST /api/jobs/{id}/retry` | Smart Retry kênh lỗi (mặc định bỏ qua kênh hết lượt; thêm `?include_quota=1` để ép thử lại) | `202 { job: PublishJob }` |
+| `GET /api/jobs/events` | Luồng SSE realtime (`snapshot`, `job_*`, `gen_job_*`, `generated_videos_updated`, `channels_updated`) | `text/event-stream` |
 | `GET /{tail:.*}` | Serve static build từ `web/dist/` (SPA fallback về `index.html`) | HTML / JS / CSS |
 
 ---
@@ -116,7 +116,13 @@ social_media_poster/
 ### 5.1. Thanh điều hướng (Topbar) & Cột Phải cố định
 - **Topbar:** Chuyển nhanh giữa **`Tạo Video Threads`** (có badge đếm số video đang chờ đăng) và **`Đăng Video Đa Kênh`**, hiển thị đèn kết nối SSE (`Live Queue`) và nút đổi giao diện `Dark / Light`.
 - **Cột Phải (`JobQueuePanel` — luôn hiển thị ở cả 2 Page):**
-  - Theo dõi đồng thời **Job Tạo Video** (thanh tiến độ %, tên tầng *Đang cào → Chuẩn hóa → Tạo giọng → Ghép MP4*, nút **Duyệt & Sửa Từ Viết Tắt** khi tạm dừng ở `awaiting_review`, nút **Dừng**) và **Job Đăng Bài** (trạng thái từng kênh, log chi tiết, nút **Xem video ↗** + **Copy link** ngay khi hoàn tất, và nút **Đăng lại kênh lỗi**).
+  - Theo dõi đồng thời **Job Tạo Video** (thanh tiến độ %, tên tầng *Đang cào → Chuẩn hóa → Tạo giọng → Ghép MP4*, nút **Duyệt & Sửa Từ Viết Tắt** khi tạm dừng ở `awaiting_review`, nút **Dừng**) và **Job Đăng Bài** (trạng thái từng kênh, log chi tiết, nút **Xem video ↗** + **Copy link** ngay khi hoàn tất).
+  - **Cơ chế Nhận diện & Cảnh báo Hết lượt Upload (`quota_exceeded`):**
+    - Tầng `publisher.py` → `job_manager.py` tự động phân loại lỗi giới hạn tải lên hằng ngày (cả tiếng Việt lẫn tiếng Anh, kể cả các job cũ nạp từ `web_jobs.json`) sang trạng thái riêng `status = "quota_exceeded"` (màu Cam cảnh báo, tách biệt khỏi lỗi kỹ thuật `status = "error"` màu Đỏ).
+    - **Trên dòng kênh:** Hiển thị pill màu cam **`⚠ Đã hết lượt upload`** kèm hướng dẫn xác minh kênh / đợi 24 giờ.
+    - **Trên Header thẻ Job:** Nếu toàn bộ kênh thất bại trong Job đều do hết lượt, badge tổng hiển thị thẳng **`Đã hết lượt upload`** (hoặc **`Xong một phần · Đã hết lượt upload`**).
+    - **Smart Retry:** Nếu có lỗi kỹ thuật (`error`), nút **`Đăng lại kênh lỗi`** chỉ chạy lại các kênh lỗi kỹ thuật (bỏ qua kênh đã hết lượt). Nếu chỉ có kênh hết lượt, hiển thị nút phụ **`Thử lại (đã hết lượt)`** (`?include_quota=1`) phòng khi người dùng vừa xác minh kênh xong.
+    - **Toast Realtime & Cooldown Kênh 24h:** SSE bắn Toast cảnh báo góc dưới phải ngay khi Job phát sinh `quota_exceeded`, đồng thời lưu dấu `quota_exhausted_at` vào `channels.json` và phát sự kiện `channels_updated` để gắn nhãn **`Đã hết lượt upload`** trên thẻ chọn kênh ở Bước 2 (nút *"Chọn tất cả hỗ trợ"* sẽ tự động bỏ qua kênh đang hết lượt, và tự xóa nhãn ngay khi kênh đăng thành công trở lại hoặc sau 24 giờ).
 
 ### 5.2. Page 1 — `Tạo Video Threads`
 - **Hàng trên chia 2 cột `50/50`:**
@@ -162,3 +168,4 @@ Bộ test trong `tests/test_web_publisher.py` kiểm tra tự động:
 3. `test_browser_headless_env_and_dotenv`: Kiểm tra `BROWSER_HEADLESS` từ biến môi trường và file `.env`.
 4. `test_full_upload_publish_and_retry_flow`: Luồng upload video + thumbnail, preview, publish partial, trả `video_link`, và khôi phục đường dẫn file khi bấm Retry sau khi khởi động lại server.
 5. `test_sidecar_json_and_generated_videos_grid_flow`: Sinh sidecar `.json`, hiển thị Grid ở trạng thái `pending` và tự động cập nhật sang `published` kèm `published_links` sau khi đăng.
+6. `test_quota_exceeded_classification_cooldown_and_smart_retry`: Phân loại thông báo giới hạn ngày (VI/EN) thành `quota_exceeded`, đánh dấu `quota_exhausted=True` trên `/api/channels`, kiểm chứng Smart Retry tự bỏ qua kênh hết lượt khi đi kèm lỗi kỹ thuật, và tự xóa cờ `quota_exhausted` khi kênh đăng thành công trở lại.
