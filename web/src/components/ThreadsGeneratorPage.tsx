@@ -141,7 +141,7 @@ export function ThreadsGeneratorPage({
   onOpenSettings,
 }: ThreadsGeneratorPageProps) {
   const [urlsText, setUrlsText] = useState("");
-  const [commentMode, setCommentMode] = useState<CommentMode>("top_likes_no_author");
+  const [commentMode, setCommentMode] = useState<CommentMode>("top_likes_with_author");
   const [maxComments, setMaxComments] = useState(8);
   const [voiceSpeedUserEdited, setVoiceSpeedUserEdited] = useState<boolean>(
     () => loadStoredVoiceSpeed() !== null

@@ -114,6 +114,11 @@ class UnifiedPostConfig:
 
     dry_run: bool = False
 
+    # Human-like behavior controls
+    persona: Optional[dict[str, Any]] = None
+    enable_humanize: bool = True
+    enable_warmup: bool = True
+
 
 def _normalize_keywords(keywords: list[str]) -> tuple[list[str], list[str]]:
     """Return (plain_tags, hashtags) from raw keywords."""
@@ -245,6 +250,9 @@ def map_to_youtube(cfg: UnifiedPostConfig) -> UploadConfig:
         "schedule_time": dt.strftime("%H:%M") if dt else None,
         "schedule_timezone": _format_gmt_offset(dt) if dt else None,
         "dry_run": cfg.dry_run,
+        "persona": cfg.persona,
+        "enable_humanize": cfg.enable_humanize,
+        "enable_warmup": cfg.enable_warmup,
     }
     kwargs.update(cfg.youtube_overrides)
     return UploadConfig(**kwargs)
@@ -288,6 +296,9 @@ def map_to_tiktok(cfg: UnifiedPostConfig) -> TikTokUploadConfig:
         "music_copyright_check": True,
         "content_check_lite": True,
         "dry_run": cfg.dry_run,
+        "persona": cfg.persona,
+        "enable_humanize": cfg.enable_humanize,
+        "enable_warmup": cfg.enable_warmup,
     }
     kwargs.update(cfg.tiktok_overrides)
     return TikTokUploadConfig(**kwargs)

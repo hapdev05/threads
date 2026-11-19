@@ -87,9 +87,14 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from playwright.sync_api import Locator, Page, sync_playwright
+
+try:
+    from uploaders.human_actor import HumanActor
+except ImportError:
+    from human_actor import HumanActor
 
 
 @dataclass
@@ -149,6 +154,11 @@ class UploadConfig:
     schedule_timezone: Optional[str] = None       # test-id index ("0".."83") or substring e.g. "GMT+0700"
     dry_run: bool = False
 
+    # Human-like behavior controls
+    persona: Optional[dict[str, Any]] = None
+    enable_humanize: bool = True
+    enable_warmup: bool = True
+
 
 @dataclass
 class UploadResult:
@@ -162,13 +172,16 @@ class UploadResult:
     thumbnail_warning_code: str = ""
 
 
-def _click_radio(scope: Locator | Page, selector: str) -> None:
+def _click_radio(scope: Locator | Page, selector: str, actor: Optional[HumanActor] = None) -> None:
     """Scroll to a Polymer radio button and click it until checked."""
     radio = scope.locator(selector).first
     radio.scroll_into_view_if_needed()
     radio.wait_for(state="visible")
     if radio.get_attribute("aria-checked") != "true":
-        radio.click()
+        if actor is not None:
+            actor.click(radio, ensure_visible=False)
+        else:
+            radio.click()
 
 
 def _set_checkbox(scope: Locator | Page, selector: str, checked: Optional[bool]) -> None:
@@ -198,17 +211,26 @@ def _select_dropdown_by_testid(page: Page, trigger_selector: str, test_id: Optio
     option.click()
 
 
-def _fill_contenteditable(scope: Locator, selector: str, value: Optional[str]) -> None:
+def _fill_contenteditable(
+    scope: Locator,
+    selector: str,
+    value: Optional[str],
+    actor: Optional[HumanActor] = None,
+) -> None:
     """Replace text inside a YouTube Studio contenteditable textbox without triggering Escape close."""
     if value is None:
         return
     box = scope.locator(selector).first
     box.scroll_into_view_if_needed()
     box.wait_for(state="visible")
-    box.click()
-    box.press("ControlOrMeta+a")
-    box.press("Backspace")
-    box.fill(value)
+    if actor is not None:
+        actor.type_text(box, value, clear_first=True, is_contenteditable=True)
+        actor.think_pause(0.25, 0.65)
+    else:
+        box.click()
+        box.press("ControlOrMeta+a")
+        box.press("Backspace")
+        box.fill(value)
     # Blur textbox & click dialog header edge to close any `#hashtag` suggestion popup safely (never press Escape!)
     box.evaluate("el => el.blur()")
     header = scope.locator(".header").first
@@ -1038,8 +1060,10 @@ def _switch_youtube_channel(page: Page, cfg: UploadConfig) -> bool:
 
 def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
     """Execute the full YouTube Studio upload flow for a single video."""
+    actor = HumanActor(page, persona=cfg.persona, enabled=cfg.enable_humanize)
     studio_url = f"https://studio.youtube.com/channel/{cfg.channel_id}"
     _goto_with_retry(page, studio_url)
+    actor.idle_drift()
 
     if not _wait_studio_ready_or_detect_mismatch(page, cfg.channel_id, timeout_ms=20000):
         if not _switch_youtube_channel(page, cfg):
@@ -1049,25 +1073,30 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
                 "Vui lòng kiểm tra lại phiên đăng nhập hoặc quét lại kênh."
             )
 
+    if cfg.enable_warmup:
+        actor.warmup("youtube")
+
     # 1. Open Upload dialog via Create -> Upload videos (language-independent)
     create_btn = page.locator(_CREATE_BTN_SELECTOR).first
     create_btn.wait_for(state="visible", timeout=15000)
-    page.wait_for_timeout(800)
+    actor.think_pause(0.5, 1.2)
     _dismiss_studio_modals(page)
     upload_item = page.locator('tp-yt-paper-dialog:visible tp-yt-paper-item').first
     for _ in range(3):
         _dismiss_studio_modals(page)
-        create_btn.click()
+        actor.click(create_btn)
         try:
             upload_item.wait_for(state="visible", timeout=3000)
             break
         except Exception:
-            page.wait_for_timeout(500)
+            actor.think_pause(0.35, 0.75)
     upload_item.wait_for(state="visible", timeout=10000)
-    upload_item.click()
+    actor.think_pause(0.2, 0.5)
+    actor.click(upload_item)
 
     dialog = page.locator("ytcp-uploads-dialog").first
     dialog.locator("tp-yt-paper-dialog#dialog, .title-row, #select-files-button").first.wait_for(state="visible", timeout=30000)
+    actor.think_pause(0.35, 0.85)
 
     # 2. Upload file
     resolved_video_path = Path(cfg.video_path).expanduser().resolve()
@@ -1079,23 +1108,25 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
 
     # 3. Wait for link allocation OR fail-fast if daily upload limit / blocking error occurs
     video_link, original_filename = _wait_upload_initialized(page, dialog, resolved_video_path.name)
+    actor.think_pause(0.4, 1.0)
 
     # 4. Basic details
-    _fill_contenteditable(dialog, "#title-textarea #textbox", cfg.title)
+    _fill_contenteditable(dialog, "#title-textarea #textbox", cfg.title, actor=actor)
     _check_upload_error(page, dialog)
-    _fill_contenteditable(dialog, "#description-textarea #textbox", cfg.description)
+    actor.think_pause(0.3, 0.8)
+    _fill_contenteditable(dialog, "#description-textarea #textbox", cfg.description, actor=actor)
 
     thumb_applied, thumb_warn_code, thumb_note = _upload_thumbnail(page, dialog, cfg.thumbnail_path)
 
     _select_playlists(page, dialog, cfg.playlists)
 
     kids_name = "VIDEO_MADE_FOR_KIDS_MFK" if cfg.made_for_kids else "VIDEO_MADE_FOR_KIDS_NOT_MFK"
-    _click_radio(dialog, f'ytkc-made-for-kids-select tp-yt-paper-radio-button[name="{kids_name}"]')
+    _click_radio(dialog, f'ytkc-made-for-kids-select tp-yt-paper-radio-button[name="{kids_name}"]', actor=actor)
 
     if cfg.age_restricted is not None:
-        dialog.locator("ytcp-video-metadata-editor-basics button:has(#age-restriction-label)").first.click()
+        actor.click(dialog.locator("ytcp-video-metadata-editor-basics button:has(#age-restriction-label)").first)
         age_name = "VIDEO_AGE_RESTRICTION_SELF" if cfg.age_restricted else "VIDEO_AGE_RESTRICTION_NONE"
-        _click_radio(dialog, f'ytcp-age-restriction-select tp-yt-paper-radio-button[name="{age_name}"]')
+        _click_radio(dialog, f'ytcp-age-restriction-select tp-yt-paper-radio-button[name="{age_name}"]', actor=actor)
 
     # 5. SHOW MORE
     _configure_advanced_section(page, dialog, cfg)
@@ -1108,8 +1139,9 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
         if priv_radio.count() > 0 and priv_radio.is_visible():
             break
         if next_btn.count() > 0 and next_btn.is_visible():
-            next_btn.click()
-        page.wait_for_timeout(600)
+            actor.think_pause(0.3, 0.8)
+            actor.click(next_btn)
+        actor.think_pause(0.4, 0.85)
     _check_upload_error(page, dialog)
     priv_radio.wait_for(state="visible", timeout=20000)
 
@@ -1155,7 +1187,10 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
             if done_btn.get_attribute("aria-disabled") != "true" and not done_btn.is_disabled():
                 break
             page.wait_for_timeout(1000)
-        done_btn.click()
+        actor.think_pause(0.6, 1.4)
+        actor.click(done_btn)
+        if cfg.enable_warmup:
+            actor.cooldown("youtube")
 
         # Wait for either the upload dialog to close OR a post-publish share/processing popup to appear, then close it
         dlg_inner = dialog.locator("tp-yt-paper-dialog#dialog").first

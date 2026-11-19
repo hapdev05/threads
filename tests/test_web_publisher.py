@@ -732,12 +732,24 @@ class TestProxyNormalizationAndMasking(unittest.TestCase):
         created_actors = []
 
         class _StubActor:
-            def __init__(self, profile_id, user_data_dir, *, headless=False, proxy_cfg=None, os_name="macos"):
+            def __init__(
+                self,
+                profile_id,
+                user_data_dir,
+                *,
+                headless=False,
+                proxy_cfg=None,
+                os_name="macos",
+                fingerprint=None,
+                persona=None,
+            ):
                 self.profile_id = profile_id
                 self.user_data_dir = user_data_dir
                 self.headless = headless
                 self.proxy_cfg = proxy_cfg
                 self.os_name = os_name
+                self.fingerprint = fingerprint
+                self.persona = persona
                 self.alive = False
                 self.stop_calls = 0
                 self.submitted = 0

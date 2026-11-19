@@ -72,9 +72,14 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from playwright.sync_api import Locator, Page, sync_playwright
+
+try:
+    from uploaders.human_actor import HumanActor
+except ImportError:
+    from human_actor import HumanActor
 
 TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp&tab=video"
 
@@ -131,6 +136,11 @@ class TikTokUploadConfig:
 
     # Safety flag: set True to fill everything without clicking final Post
     dry_run: bool = False
+
+    # Human-like behavior controls
+    persona: Optional[dict[str, Any]] = None
+    enable_humanize: bool = True
+    enable_warmup: bool = True
 
 
 @dataclass
@@ -226,27 +236,34 @@ def _set_switch(page: Page, switch_root: Locator, enabled: Optional[bool]) -> bo
     return False
 
 
-def _fill_description(page: Page, description: Optional[str]) -> None:
+def _fill_description(page: Page, description: Optional[str], actor: Optional[HumanActor] = None) -> None:
     """Fill the Draft.js caption/description editor."""
     if description is None:
         return
     editor = page.locator('div.notranslate.public-DraftEditor-content[contenteditable="true"][role="combobox"]').first
     editor.scroll_into_view_if_needed()
     editor.wait_for(state="visible")
-    editor.click()
-    editor.press("ControlOrMeta+a")
-    editor.press("Backspace")
-    page.keyboard.insert_text(description)
+    if actor is not None:
+        actor.type_text(editor, description, clear_first=True, is_contenteditable=True)
+        actor.think_pause(0.25, 0.65)
+    else:
+        editor.click()
+        editor.press("ControlOrMeta+a")
+        editor.press("Backspace")
+        page.keyboard.insert_text(description)
     editor.press("Escape")
 
 
-def _set_cover(page: Page, cover_path: Optional[str]) -> None:
+def _set_cover(page: Page, cover_path: Optional[str], actor: Optional[HumanActor] = None) -> None:
     """Open Edit cover modal and upload a custom cover image."""
     if not cover_path:
         return
     trigger = page.locator('[data-e2e="cover_container"] .cover-container').first
-    trigger.scroll_into_view_if_needed()
-    trigger.click()
+    if actor is not None:
+        actor.click(trigger)
+    else:
+        trigger.scroll_into_view_if_needed()
+        trigger.click()
 
     dialog = page.locator('div.Dialog__content[role="dialog"]').last
     dialog.wait_for(state="visible")
@@ -255,33 +272,51 @@ def _set_cover(page: Page, cover_path: Optional[str]) -> None:
     if cover_input.count() == 0:
         tabs = dialog.locator('[role="tab"], .Tabs__trigger')
         if tabs.count() >= 2:
-            tabs.nth(1).click()
+            if actor is not None:
+                actor.click(tabs.nth(1))
+            else:
+                tabs.nth(1).click()
             cover_input.wait_for(state="attached", timeout=5000)
     cover_input.set_input_files(str(Path(cover_path).expanduser().resolve()))
-    page.wait_for_timeout(1000)
+    if actor is not None:
+        actor.think_pause(0.8, 1.5)
+    else:
+        page.wait_for_timeout(1000)
 
     save_btn = dialog.locator("button.header-button.Button__root--type-primary").first
-    save_btn.click()
+    if actor is not None:
+        actor.click(save_btn)
+    else:
+        save_btn.click()
     dialog.wait_for(state="hidden", timeout=10000)
 
 
-def _set_location(page: Page, location: Optional[str]) -> None:
+def _set_location(page: Page, location: Optional[str], actor: Optional[HumanActor] = None) -> None:
     """Search and select a location from the POI autocomplete dropdown."""
     if not location:
         return
     search_input = page.locator(".poi-search input.Select__searchInput[type='text']").first
     if search_input.count() == 0:
         trigger = page.locator('.poi-search button.Select__trigger[role="combobox"]').first
-        trigger.scroll_into_view_if_needed()
-        trigger.click()
+        if actor is not None:
+            actor.click(trigger)
+        else:
+            trigger.scroll_into_view_if_needed()
+            trigger.click()
         search_input = page.locator(".poi-search input.Select__searchInput[type='text']").first
 
-    search_input.scroll_into_view_if_needed()
-    search_input.fill(location)
+    if actor is not None:
+        actor.type_text(search_input, location, clear_first=True, allow_typos=False)
+    else:
+        search_input.scroll_into_view_if_needed()
+        search_input.fill(location)
 
     first_option = page.locator('div.Select__content div.Select__item[role="option"]').first
     first_option.wait_for(state="visible", timeout=5000)
-    first_option.click()
+    if actor is not None:
+        actor.click(first_option)
+    else:
+        first_option.click()
 
 
 def _set_schedule(page: Page, cfg: TikTokUploadConfig) -> None:
@@ -398,7 +433,7 @@ def _set_schedule(page: Page, cfg: TikTokUploadConfig) -> None:
             page.wait_for_timeout(150)
 
 
-def _set_visibility(page: Page, visibility: str) -> str:
+def _set_visibility(page: Page, visibility: str, actor: Optional[HumanActor] = None) -> str:
     """Select Everyone / Friends / Only you using language-independent `data-value`."""
     code = VISIBILITY_MAP.get(visibility.upper())
     if code is None:
@@ -406,12 +441,19 @@ def _set_visibility(page: Page, visibility: str) -> str:
 
     container = page.locator('[data-e2e="video_visibility_container"]').first
     trigger = container.locator('button.Select__trigger[role="combobox"]').first
-    trigger.scroll_into_view_if_needed()
-    trigger.click()
+    if actor is not None:
+        actor.click(trigger)
+    else:
+        trigger.scroll_into_view_if_needed()
+        trigger.click()
 
     option = page.locator(f'div.Select__item[role="option"][data-value*="{code}"]').last
     option.wait_for(state="visible")
-    option.click()
+    if actor is not None:
+        actor.think_pause(0.2, 0.55)
+        actor.click(option)
+    else:
+        option.click()
     return code
 
 
@@ -463,14 +505,20 @@ def _configure_advanced_options(page: Page, cfg: TikTokUploadConfig) -> None:
 
 def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResult:
     """Execute the full TikTok Studio upload flow."""
+    actor = HumanActor(page, persona=cfg.persona, enabled=cfg.enable_humanize)
     page.goto(TIKTOK_UPLOAD_URL, wait_until="domcontentloaded")
+    actor.idle_drift()
+    if cfg.enable_warmup:
+        actor.warmup("tiktok")
+    else:
+        actor.think_pause(0.4, 1.0)
 
     # 1. Handle existing local draft banner & any confirmation modal if present
     draft_banner = page.locator('[data-e2e="local_draft_container"]').first
     try:
         draft_banner.wait_for(state="visible", timeout=3000)
         btn_sel = ".Button__root--type-ghost" if cfg.discard_existing_draft else ".Button__root--type-stroke"
-        draft_banner.locator(btn_sel).first.click()
+        actor.click(draft_banner.locator(btn_sel).first)
         _handle_modal(page, accept=True, timeout_ms=2000)
     except Exception:
         pass
@@ -481,9 +529,10 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
     resolved_video = str(Path(cfg.video_path).expanduser().resolve())
     select_btn = page.locator('button[data-e2e="select_video_button"]').first
     select_btn.wait_for(state="visible", timeout=30000)
+    actor.think_pause(0.3, 0.8)
     try:
         with page.expect_file_chooser(timeout=5000) as fc_info:
-            select_btn.click()
+            actor.click(select_btn)
         fc_info.value.set_files(resolved_video)
     except Exception:
         file_input = page.locator('[data-e2e="select_video_container"] input[type="file"], input[type="file"]').first
@@ -494,13 +543,16 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
     page.locator('button[data-e2e="post_video_button"]').first.wait_for(state="visible", timeout=60000)
     _handle_modal(page, accept=cfg.turn_on_auto_content_check, timeout_ms=3000)
     _dismiss_tutorials(page)
+    actor.think_pause(0.5, 1.2)
 
     # 4. Fill form fields
-    _fill_description(page, cfg.description)
-    _set_cover(page, cfg.cover_path)
-    _set_location(page, cfg.location)
+    _fill_description(page, cfg.description, actor=actor)
+    actor.think_pause(0.3, 0.8)
+    _set_cover(page, cfg.cover_path, actor=actor)
+    _set_location(page, cfg.location, actor=actor)
     _set_schedule(page, cfg)
-    vis_code = _set_visibility(page, cfg.visibility)
+    actor.think_pause(0.25, 0.7)
+    vis_code = _set_visibility(page, cfg.visibility, actor=actor)
 
     hq_switch = page.locator(".headline-wrapper .headline-switch .Switch__root").first
     if hq_switch.count() > 0:
@@ -512,8 +564,8 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
     # 5. Post / Schedule
     if not cfg.dry_run:
         post_btn = page.locator('button[data-e2e="post_video_button"]').first
-        post_btn.scroll_into_view_if_needed()
-        post_btn.click()
+        actor.think_pause(0.7, 1.6)
+        actor.click(post_btn)
         # Handle any confirmation modal (e.g. "Continue to post?" while checks run)
         _handle_modal(page, accept=True, timeout_ms=3000)
         # Wait for redirect away from upload page, post button disappearing, or success modal
@@ -525,6 +577,8 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
             if _handle_modal(page, accept=True, timeout_ms=300):
                 break
             page.wait_for_timeout(500)
+        if cfg.enable_warmup:
+            actor.cooldown("tiktok")
         status = "POSTED"
     else:
         status = "DRY_RUN_READY"

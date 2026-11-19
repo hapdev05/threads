@@ -228,6 +228,12 @@ def publish_to_channels(
 
         batches = _build_profile_batches(group_channels)
         group_results: list[PublishChannelResult] = []
+        profile_persona: dict[str, Any] | None = None
+        if hasattr(prov, "get_persona"):
+            try:
+                profile_persona = prov.get_persona(profile_id)
+            except Exception as exc:
+                logger.warning("Không thể đọc persona cho profile %s: %s", profile_id, exc)
 
         def _session_task(context: BrowserContext) -> list[PublishChannelResult]:
             out: list[PublishChannelResult] = []
@@ -251,6 +257,8 @@ def publish_to_channels(
                     youtube_channel_name=yt_ch.display_name if yt_ch else None,
                     visibility=request.visibility,
                     dry_run=request.dry_run,
+                    persona=profile_persona,
+                    enable_warmup=bool((profile_persona or {}).get("warmup_enabled", True)),
                 )
 
                 names = ", ".join(c.display_name for c in (yt_ch, tt_ch) if c is not None)

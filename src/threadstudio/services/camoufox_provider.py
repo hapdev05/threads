@@ -4,9 +4,11 @@ from __future__ import annotations
 from concurrent.futures import Future
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import queue
 import shutil
+import sys
 import threading
 import time
 from typing import Any, Callable, TypeVar
@@ -18,7 +20,27 @@ from playwright.sync_api import BrowserContext
 from ..core.config import project_root
 from .browser_provider import BrowserProfile, resolve_browser_headless
 
+logger = logging.getLogger("threadstudio")
 T = TypeVar("T")
+
+
+def _import_human_persona():
+    root_str = str(project_root())
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+    from uploaders.human_actor import HumanPersona  # noqa: E402
+
+    return HumanPersona
+
+
+def _generate_camoufox_fingerprint(os_name: str) -> dict[str, Any]:
+    """Generate a realistic, internally consistent Camoufox hardware fingerprint dict."""
+    from camoufox.fingerprints import Screen, generate_fingerprint
+
+    return generate_fingerprint(
+        os=os_name,
+        screen=Screen(min_width=1366, max_width=1920, min_height=768, max_height=1080),
+    )
 
 
 def normalize_proxy_string(proxy_str: str) -> str:
@@ -108,12 +130,16 @@ class _CamoufoxActor:
         headless: bool = False,
         proxy_cfg: dict[str, str] | None = None,
         os_name: str = "macos",
+        fingerprint: dict[str, Any] | None = None,
+        persona: dict[str, Any] | None = None,
     ) -> None:
         self.profile_id = profile_id
         self.user_data_dir = user_data_dir
         self.headless = headless
         self.proxy_cfg = proxy_cfg
         self.os_name = os_name or "macos"
+        self.fingerprint = fingerprint
+        self.persona = persona or {}
         self._queue: queue.Queue[_ActorCommand] = queue.Queue()
         self._ready = Future()
         self._stopped = threading.Event()
@@ -152,13 +178,19 @@ class _CamoufoxActor:
         from camoufox.sync_api import Camoufox
 
         self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        mouse_speed = self.persona.get("mouse_speed_max")
+        humanize_val: bool | float = float(mouse_speed) if isinstance(mouse_speed, (int, float)) and mouse_speed > 0 else True
         kwargs: dict[str, Any] = {
             "persistent_context": True,
             "user_data_dir": str(self.user_data_dir),
             "headless": self.headless,
-            "humanize": True,
+            "humanize": humanize_val,
+            "enable_cache": True,
             "os": self.os_name,
         }
+        if self.fingerprint:
+            kwargs["fingerprint"] = self.fingerprint
+            kwargs["i_know_what_im_doing"] = True
         if self.proxy_cfg:
             kwargs["proxy"] = self.proxy_cfg
             kwargs["geoip"] = True
@@ -212,8 +244,55 @@ class CamoufoxProvider:
     def _meta_path(self, profile_id: str) -> Path:
         return self.profiles_root / profile_id / "profile.json"
 
+    def _fingerprint_path(self, profile_id: str) -> Path:
+        return self.profiles_root / profile_id / "fingerprint.json"
+
+    def _persona_path(self, profile_id: str) -> Path:
+        return self.profiles_root / profile_id / "persona.json"
+
     def _browser_data_dir(self, profile_id: str) -> Path:
         return self.profiles_root / profile_id / "browser_data"
+
+    def ensure_fingerprint(
+        self,
+        profile_id: str,
+        os_name: str = "macos",
+        *,
+        force_regenerate: bool = False,
+    ) -> dict[str, Any]:
+        """Load the locked fingerprint for a profile, or generate & persist one if missing."""
+        fp_path = self._fingerprint_path(profile_id)
+        if not force_regenerate and fp_path.exists():
+            try:
+                data = json.loads(fp_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data:
+                    return data
+            except Exception as exc:
+                logger.warning("Fingerprint bị lỗi cho profile %s (%s), đang tạo lại.", profile_id, exc)
+
+        norm_os = os_name if os_name in ("macos", "windows", "linux") else "macos"
+        fp = _generate_camoufox_fingerprint(norm_os)
+        fp_path.parent.mkdir(parents=True, exist_ok=True)
+        fp_path.write_text(json.dumps(fp, ensure_ascii=False, indent=2), encoding="utf-8")
+        return fp
+
+    def get_persona(self, profile_id: str) -> dict[str, Any]:
+        """Load the persisted behavioral persona for a profile, creating one if missing."""
+        HumanPersona = _import_human_persona()
+        persona = HumanPersona.load_or_create(self._persona_path(profile_id), seed=profile_id)
+        return persona.to_dict()
+
+    def regenerate_fingerprint(self, profile_id: str) -> dict[str, Any]:
+        """Explicitly regenerate fingerprint for a stopped profile."""
+        with self._lock:
+            self._prune_dead_actors()
+            if profile_id in self._actors:
+                raise RuntimeError("Hãy Kill profile trước khi tạo lại fingerprint.")
+            meta = self._read_meta(profile_id)
+            if not meta:
+                raise KeyError(f"Không tìm thấy Camoufox profile: {profile_id}")
+            os_name = str(meta.get("os") or "macos")
+            return self.ensure_fingerprint(profile_id, os_name, force_regenerate=True)
 
     def _read_meta(self, profile_id: str) -> dict[str, Any]:
         meta_file = self._meta_path(profile_id)
@@ -288,6 +367,14 @@ class CamoufoxProvider:
         }
         self._write_meta(pid, meta)
         self._browser_data_dir(pid).mkdir(parents=True, exist_ok=True)
+        try:
+            self.ensure_fingerprint(pid, norm_os)
+        except Exception as exc:
+            logger.warning("Không thể sinh fingerprint cho profile %s: %s", pid, exc)
+        try:
+            self.get_persona(pid)
+        except Exception as exc:
+            logger.warning("Không thể sinh persona cho profile %s: %s", pid, exc)
         return BrowserProfile(
             id=pid,
             name=clean_name,
@@ -325,10 +412,22 @@ class CamoufoxProvider:
             if proxy is not None:
                 meta["proxy"] = normalize_proxy_string(proxy) if proxy.strip() else ""
 
+            old_os = str(meta.get("os") or "macos")
             if os_name is not None:
                 meta["os"] = os_name if os_name in ("macos", "windows", "linux") else "macos"
 
             self._write_meta(profile_id, meta)
+            if os_name is not None and meta["os"] != old_os:
+                logger.info(
+                    "Profile %s đổi OS (%s -> %s), đang tạo lại fingerprint khớp OS mới.",
+                    profile_id,
+                    old_os,
+                    meta["os"],
+                )
+                try:
+                    self.ensure_fingerprint(profile_id, meta["os"], force_regenerate=True)
+                except Exception as exc:
+                    logger.warning("Không thể tạo lại fingerprint sau khi đổi OS: %s", exc)
 
         proxy_str = str(meta.get("proxy") or "").strip()
         return BrowserProfile(
@@ -392,12 +491,26 @@ class CamoufoxProvider:
                 raise KeyError(f"Không tìm thấy Camoufox profile: {profile_id}")
 
             proxy_cfg = parse_proxy_url(meta.get("proxy", ""))
+            os_name = str(meta.get("os") or "macos")
+            fingerprint_data: dict[str, Any] | None = None
+            persona_data: dict[str, Any] | None = None
+            try:
+                fingerprint_data = self.ensure_fingerprint(profile_id, os_name)
+            except Exception as exc:
+                logger.warning("Không thể nạp fingerprint cho profile %s: %s", profile_id, exc)
+            try:
+                persona_data = self.get_persona(profile_id)
+            except Exception as exc:
+                logger.warning("Không thể nạp persona cho profile %s: %s", profile_id, exc)
+
             actor = _CamoufoxActor(
                 profile_id=profile_id,
                 user_data_dir=self._browser_data_dir(profile_id),
                 headless=headless,
                 proxy_cfg=proxy_cfg,
-                os_name=str(meta.get("os") or "macos"),
+                os_name=os_name,
+                fingerprint=fingerprint_data,
+                persona=persona_data,
             )
             actor.start()
             self._actors[profile_id] = actor
