@@ -51,6 +51,7 @@ class AppSettings:
     layout: LayoutConfig = field(default_factory=LayoutConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     presets: list[PresetProfile] = field(default_factory=list)
+    default_hashtags: list[str] = field(default_factory=list)
     output_root: str = ""
 
     def resolved_output_root(self) -> Path:
@@ -90,6 +91,7 @@ class AppSettings:
             "layout": self.layout.to_dict(),
             "media": self.media.to_dict(),
             "presets": [p.to_dict() for p in self.presets],
+            "default_hashtags": list(self.default_hashtags),
             "output_root": self.output_root,
         }
 
@@ -167,6 +169,11 @@ class AppSettings:
             layout=LayoutConfig.from_dict(raw.get("layout", {})),
             media=media,
             presets=presets,
+            default_hashtags=[
+                str(t).strip().lstrip("#")
+                for t in (raw.get("default_hashtags") or [])
+                if str(t).strip().lstrip("#")
+            ],
             output_root=raw.get("output_root", ""),
         )
 

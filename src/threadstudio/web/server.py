@@ -124,7 +124,7 @@ class _LiveChannelStore:
             return saved
 
     def upsert_scanned(self, channels: list[SocialChannel]) -> int:
-        """Upsert scanned channels while preserving active 24h quota_exhausted_at and channel warnings."""
+        """Upsert scanned channels while preserving quota, warnings, and user-managed settings."""
         if not channels:
             return 0
         with self._lock:
@@ -136,9 +136,54 @@ class _LiveChannelStore:
                         ch.extra["quota_exhausted_at"] = existing.extra["quota_exhausted_at"]
                     if "warnings" in existing.extra and "warnings" not in ch.extra:
                         ch.extra["warnings"] = list(existing.extra["warnings"])
+                    if "custom_hashtags" in existing.extra and "custom_hashtags" not in ch.extra:
+                        ch.extra["custom_hashtags"] = list(existing.extra["custom_hashtags"])
+                    if "posting_schedule" in existing.extra and "posting_schedule" not in ch.extra:
+                        ch.extra["posting_schedule"] = list(existing.extra["posting_schedule"])
+                    if "topic_description" in existing.extra and "topic_description" not in ch.extra:
+                        ch.extra["topic_description"] = str(existing.extra["topic_description"])
             count = self._store.upsert_many(channels)
             self._last_mtime = self._read_mtime()
             return count
+
+    def update_channel_settings(
+        self,
+        uid: str,
+        *,
+        display_name: str | None = None,
+        handle: str | None = None,
+        custom_hashtags: list[str] | None = None,
+        posting_schedule: list[str] | None = None,
+        topic_description: str | None = None,
+    ) -> SocialChannel | None:
+        with self._lock:
+            self._reload_if_needed_locked()
+            ch = self._store._channels.get(uid)
+            if ch is None:
+                return None
+            if display_name is not None:
+                clean_name = display_name.strip()
+                if not clean_name:
+                    raise ValueError("Tên kênh không được để trống.")
+                ch.display_name = clean_name
+            if handle is not None:
+                clean_handle = handle.strip()
+                if (
+                    clean_handle
+                    and not clean_handle.startswith("@")
+                    and ch.platform in ("youtube", "tiktok", "threads", "instagram")
+                ):
+                    clean_handle = f"@{clean_handle}"
+                ch.handle = clean_handle
+            if custom_hashtags is not None:
+                ch.extra["custom_hashtags"] = list(custom_hashtags)
+            if posting_schedule is not None:
+                ch.extra["posting_schedule"] = list(posting_schedule)
+            if topic_description is not None:
+                ch.extra["topic_description"] = topic_description.strip()
+            saved = self._store.upsert(ch)
+            self._last_mtime = self._read_mtime()
+            return saved
 
     def remove(self, uid: str) -> bool:
         with self._lock:
@@ -361,6 +406,17 @@ def create_app(
         d["quota_exhausted"] = exhausted
         d["quota_exhausted_at"] = exhausted_at
         d["warnings"] = _extract_channel_warnings(ch)
+        d["custom_hashtags"] = [
+            str(t).strip().lstrip("#")
+            for t in (ch.extra.get("custom_hashtags") or [])
+            if str(t).strip().lstrip("#")
+        ]
+        d["posting_schedule"] = [
+            str(t).strip()
+            for t in (ch.extra.get("posting_schedule") or [])
+            if str(t).strip()
+        ]
+        d["topic_description"] = str(ch.extra.get("topic_description") or "")
         return d
 
     def _build_channels_payload() -> list[dict]:
@@ -651,6 +707,40 @@ def create_app(
         selected_channels = live_channels.resolve_uids(channel_uids)
         if not selected_channels:
             return web.json_response({"error": "Không tìm thấy các kênh đã chọn trong ChannelStore."}, status=400)
+
+        if publish_at:
+            try:
+                parsed_dt = datetime.fromisoformat(publish_at)
+            except ValueError:
+                return web.json_response({"error": "Định dạng thời gian hẹn đăng không hợp lệ."}, status=400)
+            if parsed_dt.tzinfo is None:
+                parsed_dt = parsed_dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+            now_dt = datetime.now(parsed_dt.tzinfo)
+            if parsed_dt <= now_dt:
+                return web.json_response({"error": "Thời gian hẹn đăng phải ở tương lai."}, status=400)
+            has_tiktok = any(ch.platform == "tiktok" for ch in selected_channels)
+            if has_tiktok:
+                if parsed_dt < now_dt + timedelta(minutes=15):
+                    return web.json_response(
+                        {"error": "TikTok yêu cầu hẹn đăng sau hiện tại ít nhất 15 phút."},
+                        status=400,
+                    )
+                if parsed_dt > now_dt + timedelta(days=10):
+                    return web.json_response(
+                        {"error": "TikTok chỉ hỗ trợ hẹn đăng tối đa 10 ngày tới."},
+                        status=400,
+                    )
+            else:
+                if parsed_dt < now_dt + timedelta(minutes=5):
+                    return web.json_response(
+                        {"error": "Thời gian hẹn đăng cần sau hiện tại ít nhất 5 phút."},
+                        status=400,
+                    )
+                if parsed_dt > now_dt + timedelta(days=365):
+                    return web.json_response(
+                        {"error": "Thời gian hẹn đăng không được vượt quá 365 ngày tới."},
+                        status=400,
+                    )
 
         job = jobs.submit_job(
             channels=selected_channels,
@@ -1126,6 +1216,8 @@ def create_app(
             body = {}
         provider_id = str(body.get("provider_id", "")).strip() or request.query.get("provider_id", "").strip() or None
         open_url = str(body.get("open_url", "")).strip() or None
+        raw_headless = body.get("headless")
+        headless: bool | None = raw_headless if isinstance(raw_headless, bool) else None
 
         try:
             result = await asyncio.to_thread(
@@ -1133,6 +1225,7 @@ def create_app(
                 profile_id,
                 provider_id=provider_id,
                 open_url=open_url,
+                headless=headless,
             )
         except DonutPlanRequiredError as exc:
             return web.json_response(
@@ -1240,6 +1333,77 @@ def create_app(
         saved = live_channels.upsert_manual(ch)
         jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
         return web.json_response({"channel": _serialize_channel(saved)}, status=201)
+
+    def _clean_hashtag_list(raw: object) -> list[str]:
+        if not isinstance(raw, list):
+            raise ValueError("Danh sách hashtag phải là mảng.")
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            token = str(item or "").strip().lstrip("#").strip()
+            if not token:
+                continue
+            key = token.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(token)
+        return out
+
+    def _clean_schedule_list(raw: object) -> list[str]:
+        if not isinstance(raw, list):
+            raise ValueError("Danh sách lịch đăng phải là mảng.")
+        out: set[str] = set()
+        for item in raw:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            if ":" in s:
+                parts = s.split(":", 1)
+                if not (parts[0].isdigit() and parts[1].isdigit()):
+                    raise ValueError(f"Giờ đăng không hợp lệ: '{s}'. Dùng định dạng HH:MM (VD: 02:00, 14:30).")
+                h, m = int(parts[0]), int(parts[1])
+            elif s.isdigit():
+                h, m = int(s), 0
+            else:
+                raise ValueError(f"Giờ đăng không hợp lệ: '{s}'. Dùng định dạng HH:MM (VD: 02:00, 14:30).")
+            if not (0 <= h <= 23 and 0 <= m <= 59):
+                raise ValueError(f"Giờ đăng ngoài phạm vi 00:00–23:59: '{s}'.")
+            out.add(f"{h:02d}:{m:02d}")
+        return sorted(out)
+
+    async def handle_update_channel(request: web.Request) -> web.Response:
+        uid = request.match_info["uid"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload phải là JSON object."}, status=400)
+
+        try:
+            display_name = str(body["display_name"]).strip() if "display_name" in body and body["display_name"] is not None else None
+            handle = str(body["handle"]).strip() if "handle" in body and body["handle"] is not None else None
+            custom_hashtags = _clean_hashtag_list(body["custom_hashtags"]) if "custom_hashtags" in body and body["custom_hashtags"] is not None else None
+            posting_schedule = _clean_schedule_list(body["posting_schedule"]) if "posting_schedule" in body and body["posting_schedule"] is not None else None
+            topic_description = str(body["topic_description"]) if "topic_description" in body and body["topic_description"] is not None else None
+
+            updated = live_channels.update_channel_settings(
+                uid,
+                display_name=display_name,
+                handle=handle,
+                custom_hashtags=custom_hashtags,
+                posting_schedule=posting_schedule,
+                topic_description=topic_description,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        if updated is None:
+            return web.json_response({"error": "Không tìm thấy kênh cần cập nhật."}, status=404)
+
+        jobs.emit_event("channels_updated", {"channels": _build_channels_payload()})
+        return web.json_response({"channel": _serialize_channel(updated)})
 
     async def handle_delete_channel(request: web.Request) -> web.Response:
         uid = request.match_info["uid"]
@@ -1392,6 +1556,7 @@ def create_app(
 
     app.router.add_get("/api/channels", handle_channels)
     app.router.add_post("/api/channels", handle_add_channel)
+    app.router.add_patch("/api/channels/{uid}", handle_update_channel)
     app.router.add_get("/api/channels/scan", handle_get_scan_state)
     app.router.add_post("/api/channels/scan", handle_start_scan)
     app.router.add_post("/api/channels/bulk-delete", handle_bulk_delete_channels)

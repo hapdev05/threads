@@ -398,19 +398,50 @@ class AccountManager:
         *,
         provider_id: str | None = None,
         open_url: str | None = None,
+        headless: bool | None = None,
     ) -> dict[str, Any]:
         prov = self._resolve_provider(provider_id)
         clean_url = validate_open_url(open_url)
 
-        # Strictly follow BROWSER_HEADLESS from .env via headless=None -> resolve_browser_headless(default=False)
-        prov.start_profile(profile_id, headless=None)
+        was_headless = (
+            prov.is_running_headless(profile_id)
+            if hasattr(prov, "is_running_headless")
+            else None
+        )
+
+        # headless=None follows BROWSER_HEADLESS from .env; headless=False forces headed
+        # (and restarts from headless -> headed for Camoufox).
+        prov.start_profile(profile_id, headless=headless)
+        restarted_headed = bool(headless is False and was_headless is True)
 
         if clean_url:
             def _open_page(ctx: BrowserContext) -> None:
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page = None
+                if ctx.pages:
+                    first_url = (getattr(ctx.pages[0], "url", "") or "").strip().lower()
+                    if first_url in ("", "about:blank"):
+                        page = ctx.pages[0]
+                if page is None:
+                    page = ctx.new_page()
                 page.goto(clean_url, wait_until="domcontentloaded", timeout=30_000)
+                if hasattr(page, "bring_to_front"):
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
 
-            prov.run_in_session(profile_id, _open_page, auto_start=True, headless=None)
+            prov.run_in_session(profile_id, _open_page, auto_start=True, headless=headless)
+
+        actual_headless = (
+            prov.is_running_headless(profile_id)
+            if hasattr(prov, "is_running_headless")
+            else None
+        )
+        effective_headless = (
+            actual_headless
+            if actual_headless is not None
+            else (resolve_browser_headless(default=False) if headless is None else bool(headless))
+        )
 
         snap = self.list_profiles_snapshot(prov.provider_id)
         self._emit("profiles_updated", snap)
@@ -419,7 +450,8 @@ class AccountManager:
             "ok": True,
             "profile": found,
             "opened_url": clean_url or "",
-            "browser_headless": resolve_browser_headless(default=False),
+            "browser_headless": effective_headless,
+            "restarted_headed": restarted_headed,
         }
 
     def kill_profile(self, profile_id: str, *, provider_id: str | None = None) -> dict[str, Any]:
@@ -441,7 +473,7 @@ class AccountManager:
         self._emit("profiles_updated", snap)
 
     def open_threads_login(self) -> dict[str, Any]:
-        """Ensure Camoufox 'threads' profile exists and open threads.com/login respecting .env BROWSER_HEADLESS."""
+        """Ensure Camoufox 'threads' profile exists and open threads.com/login in headed mode."""
         prov = self._resolve_provider("camoufox")
         if prov.provider_id != "camoufox":
             raise RuntimeError("Chưa đăng ký CamoufoxProvider để mở phiên đăng nhập Threads.")
@@ -459,17 +491,19 @@ class AccountManager:
             existing.id,
             provider_id="camoufox",
             open_url="https://www.threads.com/login",
+            headless=False,
         )
-        is_headless = resolve_browser_headless(default=False)
+        restarted_headed = bool(res.get("restarted_headed"))
         msg = (
-            "Đã bật profile 'threads' (chế độ ẩn theo .env BROWSER_HEADLESS=true)."
-            if is_headless
+            "Đã khởi động lại profile 'threads' sang chế độ hiển thị để đăng nhập Threads. Đăng nhập xong bạn có thể bấm Kill để lưu phiên."
+            if restarted_headed
             else "Đã mở trình duyệt đăng nhập Threads (profile 'threads'). Đăng nhập xong bạn có thể bấm Kill để lưu phiên."
         )
         return {
             "ok": True,
             "profile": res["profile"],
-            "browser_headless": is_headless,
+            "browser_headless": False,
+            "restarted_headed": restarted_headed,
             "message": msg,
         }
 

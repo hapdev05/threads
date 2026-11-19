@@ -72,7 +72,7 @@ import argparse
 import json
 import sys
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -142,15 +142,33 @@ def _append_hashtags(base_text: str, hashtags: list[str], max_len: Optional[int]
     return text
 
 
+TIKTOK_MIN_SCHEDULE_MINUTES = 15
+TIKTOK_MAX_SCHEDULE_DAYS = 10
+
+
 def _parse_publish_at(publish_at: Optional[str]) -> Optional[datetime]:
-    """Parse ISO 8601 publish_at string and validate it is not in the past."""
+    """Parse ISO 8601 publish_at string, attach local tz if naive, and validate it is in the future."""
     if not publish_at:
         return None
-    dt = datetime.fromisoformat(publish_at)
-    now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+    dt = datetime.fromisoformat(publish_at.strip())
+    if dt.tzinfo is None:
+        local_tz = datetime.now().astimezone().tzinfo
+        dt = dt.replace(tzinfo=local_tz)
+    now = datetime.now(dt.tzinfo)
     if dt <= now:
         raise ValueError(f"publish_at ({publish_at}) must be in the future.")
     return dt
+
+
+def _round_up_5min(dt: datetime) -> datetime:
+    """Round datetime up to the nearest 5-minute step (keeps exact multiples unchanged)."""
+    rem = dt.minute % 5
+    if rem == 0 and dt.second == 0 and dt.microsecond == 0:
+        return dt
+    add_mins = (5 - rem) if rem != 0 else 0
+    if add_mins == 0 and (dt.second > 0 or dt.microsecond > 0):
+        add_mins = 5
+    return (dt + timedelta(minutes=add_mins)).replace(second=0, microsecond=0)
 
 
 def _format_gmt_offset(dt: datetime) -> Optional[str]:
@@ -184,7 +202,17 @@ def validate_unified_config(cfg: UnifiedPostConfig) -> None:
     if "youtube" in cfg.targets and not cfg.youtube_channel_id:
         raise ValueError("youtube_channel_id is required when 'youtube' is in targets.")
 
-    _parse_publish_at(cfg.publish_at)
+    dt = _parse_publish_at(cfg.publish_at)
+    if dt and "tiktok" in cfg.targets:
+        now = datetime.now(dt.tzinfo)
+        if dt < now + timedelta(minutes=TIKTOK_MIN_SCHEDULE_MINUTES):
+            raise ValueError(
+                f"Thời gian hẹn đăng TikTok phải cách hiện tại ít nhất {TIKTOK_MIN_SCHEDULE_MINUTES} phút."
+            )
+        if dt > now + timedelta(days=TIKTOK_MAX_SCHEDULE_DAYS):
+            raise ValueError(
+                f"TikTok chỉ hỗ trợ hẹn đăng tối đa {TIKTOK_MAX_SCHEDULE_DAYS} ngày."
+            )
 
 
 def map_to_youtube(cfg: UnifiedPostConfig) -> UploadConfig:
@@ -213,7 +241,7 @@ def map_to_youtube(cfg: UnifiedPostConfig) -> UploadConfig:
         "made_for_kids": False,
         "tags": plain_tags,
         "visibility": yt_visibility,
-        "schedule_date": dt.strftime("%b %d, %Y") if dt else None,
+        "schedule_date": dt.strftime("%Y-%m-%d") if dt else None,
         "schedule_time": dt.strftime("%H:%M") if dt else None,
         "schedule_timezone": _format_gmt_offset(dt) if dt else None,
         "dry_run": cfg.dry_run,
@@ -228,10 +256,12 @@ def map_to_tiktok(cfg: UnifiedPostConfig) -> TikTokUploadConfig:
     tt_caption = _append_hashtags(cfg.title, hashtags)
     dt = _parse_publish_at(cfg.publish_at)
 
+    tt_date = None
     tt_time = None
     if dt:
-        rounded_min = (dt.minute // 5) * 5
-        tt_time = f"{dt.hour:02d}:{rounded_min:02d}"
+        tt_dt = _round_up_5min(dt)
+        tt_date = tt_dt.strftime("%Y-%m-%d")
+        tt_time = tt_dt.strftime("%H:%M")
 
     vis = (cfg.visibility or "PUBLIC").strip().upper()
     tt_visibility_map = {
@@ -252,7 +282,7 @@ def map_to_tiktok(cfg: UnifiedPostConfig) -> TikTokUploadConfig:
         "cover_path": cfg.thumbnail_path,
         "location": None,
         "schedule": bool(dt),
-        "schedule_date": dt.strftime("%Y-%m-%d") if dt else None,
+        "schedule_date": tt_date,
         "schedule_time": tt_time,
         "visibility": tt_visibility,
         "music_copyright_check": True,

@@ -1,8 +1,62 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BookmarkPlus, Check, Film, ImageOff, Loader2, Rocket, Sparkles } from "lucide-react";
 import { generateAiMetadata } from "../api/client";
 import type { MetadataPreset, StoredThumbnail, StoredVideo } from "../types/api";
 import { GeminiIcon } from "./GeminiIcon";
+import { HashtagInput } from "./HashtagInput";
+
+export interface PublishScheduleBounds {
+  minMinutes: number;
+  maxDays: number;
+  hasTikTok: boolean;
+}
+
+export function getPublishScheduleBounds(selectedPlatforms?: string[]): PublishScheduleBounds {
+  const hasTikTok = Boolean(selectedPlatforms?.some((p) => p.toLowerCase() === "tiktok"));
+  return hasTikTok
+    ? { minMinutes: 15, maxDays: 10, hasTikTok: true }
+    : { minMinutes: 5, maxDays: 365, hasTikTok: false };
+}
+
+export function formatDateTimeLocal(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function validatePublishAt(
+  publishAt: string,
+  selectedPlatforms?: string[],
+  nowMs: number = Date.now()
+): string {
+  const raw = (publishAt || "").trim();
+  if (!raw) return "";
+
+  const targetMs = new Date(raw).getTime();
+  if (Number.isNaN(targetMs)) {
+    return "Định dạng thời gian hẹn đăng không hợp lệ.";
+  }
+
+  const { minMinutes, maxDays, hasTikTok } = getPublishScheduleBounds(selectedPlatforms);
+  if (targetMs <= nowMs) {
+    return "Thời gian hẹn đăng phải ở tương lai.";
+  }
+
+  const minMs = nowMs + minMinutes * 60 * 1000;
+  if (targetMs < minMs) {
+    return hasTikTok
+      ? `TikTok yêu cầu hẹn đăng sau hiện tại ít nhất ${minMinutes} phút.`
+      : `Thời gian hẹn đăng cần sau hiện tại ít nhất ${minMinutes} phút.`;
+  }
+
+  const maxMs = nowMs + maxDays * 24 * 60 * 60 * 1000;
+  if (targetMs > maxMs) {
+    return hasTikTok
+      ? `TikTok chỉ hỗ trợ hẹn đăng tối đa ${maxDays} ngày tới.`
+      : `Thời gian hẹn đăng không được vượt quá ${maxDays} ngày tới.`;
+  }
+
+  return "";
+}
 
 interface MetadataFormProps {
   selectedVideo: StoredVideo | null;
@@ -13,6 +67,8 @@ interface MetadataFormProps {
   title: string;
   description: string;
   keywords: string[];
+  defaultHashtags?: string[];
+  hasDismissedDefaultHashtags?: boolean;
   visibility: "PUBLIC" | "PRIVATE" | "UNLISTED";
   publishAt: string;
   dryRun: boolean;
@@ -23,6 +79,8 @@ interface MetadataFormProps {
   onChangeTitle: (v: string) => void;
   onChangeDescription: (v: string) => void;
   onChangeKeywords: (v: string[]) => void;
+  onDismissDefaultHashtag?: (tag: string) => void;
+  onRestoreDefaultHashtags?: () => void;
   onChangeVisibility: (v: "PUBLIC" | "PRIVATE" | "UNLISTED") => void;
   onChangePublishAt: (v: string) => void;
   onChangeDryRun: (v: boolean) => void;
@@ -47,6 +105,8 @@ export function MetadataForm({
   title,
   description,
   keywords,
+  defaultHashtags = [],
+  hasDismissedDefaultHashtags = false,
   visibility,
   publishAt,
   dryRun,
@@ -57,6 +117,8 @@ export function MetadataForm({
   onChangeTitle,
   onChangeDescription,
   onChangeKeywords,
+  onDismissDefaultHashtag,
+  onRestoreDefaultHashtags,
   onChangeVisibility,
   onChangePublishAt,
   onChangeDryRun,
@@ -65,7 +127,6 @@ export function MetadataForm({
   onSavePreset,
   onSubmit,
 }: MetadataFormProps) {
-  const [tagDraft, setTagDraft] = useState("");
   const [presetName, setPresetName] = useState("");
   const [showPresetSave, setShowPresetSave] = useState(false);
 
@@ -74,6 +135,20 @@ export function MetadataForm({
   const [generatingAi, setGeneratingAi] = useState(false);
   const [aiError, setAiError] = useState("");
   const [aiSuccessNote, setAiSuccessNote] = useState("");
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, [publishAt, selectedPlatforms]);
+
+  const scheduleBounds = getPublishScheduleBounds(selectedPlatforms);
+  const minPublishAt = formatDateTimeLocal(new Date(nowMs + scheduleBounds.minMinutes * 60 * 1000));
+  const maxPublishAt = formatDateTimeLocal(
+    new Date(nowMs + scheduleBounds.maxDays * 24 * 60 * 60 * 1000)
+  );
+  const publishAtError = validatePublishAt(publishAt, selectedPlatforms, nowMs);
 
   const handleGenerateAi = async () => {
     setAiError("");
@@ -102,22 +177,6 @@ export function MetadataForm({
     } finally {
       setGeneratingAi(false);
     }
-  };
-
-  const commitTag = (rawInput?: string) => {
-    const source = rawInput !== undefined ? rawInput : tagDraft;
-    const parts = source
-      .split(/[,，\n]+/)
-      .map((s) => s.trim().replace(/^#+/, "").trim())
-      .filter(Boolean);
-    if (parts.length > 0) {
-      const merged = [...keywords];
-      for (const p of parts) {
-        if (!merged.includes(p)) merged.push(p);
-      }
-      onChangeKeywords(merged);
-    }
-    setTagDraft("");
   };
 
   return (
@@ -315,36 +374,25 @@ export function MetadataForm({
             <div>
               <label className="field-label">
                 <span>Hashtags / Từ khóa (nhấn Enter hoặc dấu phẩy để thêm)</span>
+                {hasDismissedDefaultHashtags && onRestoreDefaultHashtags && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ padding: "1px 6px", fontSize: 11 }}
+                    onClick={onRestoreDefaultHashtags}
+                  >
+                    Khôi phục mặc định
+                  </button>
+                )}
               </label>
-              <div className="tag-input-box">
-                {keywords.map((kw) => (
-                  <span key={kw} className="tag-chip">
-                    #{kw}
-                    <button
-                      type="button"
-                      onClick={() => onChangeKeywords(keywords.filter((k) => k !== kw))}
-                      aria-label={`Xóa ${kw}`}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-                <input
-                  className="tag-raw-input"
-                  placeholder="shorts, threads, tam_su..."
-                  value={tagDraft}
-                  onChange={(e) => setTagDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === ",") {
-                      e.preventDefault();
-                      commitTag();
-                    } else if (e.key === "Backspace" && !tagDraft && keywords.length > 0) {
-                      onChangeKeywords(keywords.slice(0, -1));
-                    }
-                  }}
-                  onBlur={() => commitTag()}
-                />
-              </div>
+              <HashtagInput
+                tags={keywords}
+                onChange={onChangeKeywords}
+                pinnedTags={defaultHashtags}
+                pinnedVariant="amber"
+                onRemovePinnedTag={onDismissDefaultHashtag}
+                placeholder="shorts, threads, tam_su..."
+              />
             </div>
 
             <div className="two-col">
@@ -368,13 +416,38 @@ export function MetadataForm({
               <div>
                 <label className="field-label">
                   <span>Hẹn giờ đăng (Tùy chọn)</span>
+                  {publishAt && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ padding: "1px 6px", fontSize: 11 }}
+                      onClick={() => onChangePublishAt("")}
+                    >
+                      Xóa lịch
+                    </button>
+                  )}
                 </label>
                 <input
                   type="datetime-local"
                   className="input"
+                  min={minPublishAt}
+                  max={maxPublishAt}
+                  aria-invalid={Boolean(publishAtError)}
+                  style={publishAtError ? { borderColor: "var(--danger)" } : undefined}
                   value={publishAt}
                   onChange={(e) => onChangePublishAt(e.target.value)}
                 />
+                {publishAtError ? (
+                  <div style={{ color: "var(--danger)", fontSize: 12, marginTop: 4 }}>
+                    {publishAtError}
+                  </div>
+                ) : (
+                  <div className="dim" style={{ fontSize: 11, marginTop: 4 }}>
+                    {scheduleBounds.hasTikTok
+                      ? `TikTok: tối thiểu sau ${scheduleBounds.minMinutes} phút, tối đa ${scheduleBounds.maxDays} ngày.`
+                      : `Tối thiểu sau ${scheduleBounds.minMinutes} phút, tối đa ${scheduleBounds.maxDays} ngày.`}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -494,7 +567,7 @@ export function MetadataForm({
         <button
           type="button"
           className="btn btn-primary btn-lg"
-          disabled={!canSubmit || submitting}
+          disabled={!canSubmit || submitting || Boolean(publishAtError)}
           onClick={onSubmit}
         >
           <Rocket size={17} />

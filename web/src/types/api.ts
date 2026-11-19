@@ -24,6 +24,9 @@ export interface SocialChannel {
   quota_exhausted?: boolean;
   quota_exhausted_at?: string;
   warnings?: ChannelWarning[];
+  custom_hashtags?: string[];
+  posting_schedule?: string[];
+  topic_description?: string;
   extra?: Record<string, unknown>;
 }
 
@@ -296,6 +299,9 @@ export interface StudioSettingsDTO {
     output_root: string;
     resolved_output_root: string;
   };
+  publishing?: {
+    default_hashtags: string[];
+  };
 }
 
 export interface StudioSettingsUpdatePayload {
@@ -331,6 +337,9 @@ export interface StudioSettingsUpdatePayload {
     max_render_workers?: number;
     prefer_nvenc?: boolean;
     output_root?: string;
+  };
+  publishing?: {
+    default_hashtags?: string[];
   };
 }
 
@@ -447,6 +456,14 @@ export interface ManualChannelPayload {
   account_id: string;
   display_name: string;
   handle: string;
+}
+
+export interface UpdateChannelPayload {
+  display_name?: string;
+  handle?: string;
+  custom_hashtags?: string[];
+  posting_schedule?: string[];
+  topic_description?: string;
 }
 
 export interface CreateProfilePayload {

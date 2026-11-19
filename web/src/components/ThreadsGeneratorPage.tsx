@@ -304,7 +304,7 @@ export function ThreadsGeneratorPage({
                 title="Cấu hình giọng đọc AI, clone giọng, kho nhạc nền & SFX"
               >
                 <Settings size={13} />
-                Giọng &amp; Kho Media
+                Giọng &amp; Media
               </button>
             )}
           </div>

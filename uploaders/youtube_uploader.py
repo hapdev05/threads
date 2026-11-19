@@ -85,6 +85,7 @@ import argparse
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -424,6 +425,30 @@ def _configure_advanced_section(page: Page, dialog: Locator, cfg: UploadConfig) 
     _set_checkbox(dialog, "ytcp-form-checkbox.allow-ratings #checkbox", cfg.show_likes)
 
 
+def _parse_schedule_date_parts(date_str: str) -> Optional[tuple[int, int, int]]:
+    """Parse common date formats into (year, month, day) for locale-aware Intl formatting."""
+    raw = (date_str or "").strip()
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%d %b %Y", "%d/%m/%Y", "%m/%d/%Y"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return dt.year, dt.month, dt.day
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_schedule_time_parts(time_str: str) -> Optional[tuple[int, int]]:
+    """Parse 24h ('15:30') or 12h ('3:30 PM') time string into (hour_24, minute)."""
+    raw = (time_str or "").strip()
+    for fmt in ("%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M%p"):
+        try:
+            dt = datetime.strptime(raw.upper(), fmt)
+            return dt.hour, dt.minute
+        except ValueError:
+            continue
+    return None
+
+
 def _configure_visibility(page: Page, dialog: Locator, cfg: UploadConfig) -> None:
     """Select Private / Unlisted / Public or Schedule with date, time, and timezone."""
     mode = cfg.visibility.upper()
@@ -434,35 +459,124 @@ def _configure_visibility(page: Page, dialog: Locator, cfg: UploadConfig) -> Non
     if mode != "SCHEDULE":
         raise ValueError(f"Unsupported visibility mode: {cfg.visibility}")
 
-    _click_radio(dialog, 'tp-yt-paper-radio-button#schedule-radio-button[name="SCHEDULE"]')
-    scheduler = dialog.locator("ytcp-visibility-scheduler")
-    scheduler.wait_for(state="visible")
+    # Expand Schedule section (modern YouTube Studio uses #second-container-expand-button;
+    # older/variant UIs may expose #schedule-radio-button without name="SCHEDULE")
+    scheduler = dialog.locator("ytcp-visibility-scheduler, ytcp-datetime-picker").first
+    if not (scheduler.count() > 0 and scheduler.is_visible()):
+        expand_btn = dialog.locator("#second-container-expand-button").first
+        sched_radio = dialog.locator("tp-yt-paper-radio-button#schedule-radio-button").first
+        second_container = dialog.locator("#second-container").first
+        if expand_btn.count() > 0 and expand_btn.is_visible():
+            expand_btn.scroll_into_view_if_needed()
+            expand_btn.click()
+        elif sched_radio.count() > 0 and sched_radio.is_visible():
+            sched_radio.scroll_into_view_if_needed()
+            if sched_radio.get_attribute("aria-checked") != "true":
+                sched_radio.click()
+        elif second_container.count() > 0 and second_container.is_visible():
+            second_container.scroll_into_view_if_needed()
+            second_container.click()
+        else:
+            raise RuntimeError("Không tìm thấy nút mở mục Lên lịch (Schedule) trên YouTube Studio.")
+
+    dt_picker = dialog.locator("ytcp-datetime-picker").first
+    dt_picker.wait_for(state="visible", timeout=10000)
 
     if cfg.schedule_date:
-        date_trigger = scheduler.locator("ytcp-datetime-picker #datepicker-trigger ytcp-dropdown-trigger div[role='button']").first
+        date_trigger = dt_picker.locator("#datepicker-trigger ytcp-dropdown-trigger div[role='button'], #datepicker-trigger").first
+        date_trigger.scroll_into_view_if_needed()
         date_trigger.click()
+
         date_input = page.locator("ytcp-date-picker tp-yt-paper-input#textbox input").last
-        date_input.wait_for(state="visible")
-        date_input.fill(cfg.schedule_date)
+        date_input.wait_for(state="visible", timeout=5000)
+
+        date_value = cfg.schedule_date
+        parts = _parse_schedule_date_parts(cfg.schedule_date)
+        if parts is not None:
+            y, m, d = parts
+            localized = page.evaluate(
+                """([yr, mo, dy]) => {
+                    const lang = document.documentElement.lang || navigator.language || 'en';
+                    return new Intl.DateTimeFormat(lang, {
+                        month: 'short',
+                        day: 'numeric',
+                        year: 'numeric',
+                    }).format(new Date(yr, mo - 1, dy));
+                }""",
+                [y, m, d],
+            )
+            if localized:
+                date_value = str(localized).strip()
+
+        date_input.click()
+        date_input.press("ControlOrMeta+a")
+        date_input.fill(date_value)
         date_input.press("Enter")
+        page.wait_for_timeout(400)
 
     if cfg.schedule_time:
-        time_input = scheduler.locator("ytcp-datetime-picker #time-of-day-container tp-yt-paper-input#textbox input").first
-        time_input.wait_for(state="visible")
-        time_input.fill(cfg.schedule_time)
+        time_input = dt_picker.locator("#time-of-day-container tp-yt-paper-input#textbox input, #time-of-day-container input").first
+        time_input.wait_for(state="visible", timeout=5000)
+        current_time_val = (time_input.input_value() or "").strip()
+
+        time_value = cfg.schedule_time
+        t_parts = _parse_schedule_time_parts(cfg.schedule_time)
+        if t_parts is not None:
+            hr, mn = t_parts
+            if re.search(r"[AP]M", current_time_val, re.IGNORECASE):
+                suffix = "PM" if hr >= 12 else "AM"
+                hr12 = hr % 12 or 12
+                time_value = f"{hr12}:{mn:02d} {suffix}"
+            else:
+                time_value = f"{hr:02d}:{mn:02d}"
+
+        time_input.click()
+        time_input.press("ControlOrMeta+a")
+        time_input.fill(time_value)
         time_input.press("Enter")
+        page.wait_for_timeout(400)
+        # Blur input safely so dropdown closes and value commits
+        time_input.evaluate("el => el.blur()")
+        page.wait_for_timeout(200)
 
     if cfg.schedule_timezone:
-        tz_btn = scheduler.locator("#timezone-select-button button").first
-        tz_btn.click()
-        tz_dialog = page.locator("tp-yt-paper-dialog").last
-        tz_dialog.wait_for(state="visible")
-        if cfg.schedule_timezone.isdigit():
-            tz_item = tz_dialog.locator(f'tp-yt-paper-item[test-id="{cfg.schedule_timezone}"]').first
-        else:
-            tz_item = tz_dialog.locator("tp-yt-paper-item", has_text=cfg.schedule_timezone).first
-        tz_item.scroll_into_view_if_needed()
-        tz_item.click()
+        tz_btn = dialog.locator("ytcp-visibility-scheduler #timezone-select-button button, #timezone-select-button button").first
+        if tz_btn.count() > 0 and tz_btn.is_visible():
+            tz_query = cfg.schedule_timezone.strip()
+            # Normalize GMT+0700 -> also match GMT+07:00
+            m_off = re.match(r"^(?:GMT|UTC)([+-])(\d{2}):?(\d{2})$", tz_query, re.IGNORECASE)
+            tz_candidates = [tz_query]
+            if m_off:
+                sign, hh_off, mm_off = m_off.groups()
+                tz_candidates = [
+                    f"GMT{sign}{hh_off}:{mm_off}",
+                    f"GMT{sign}{hh_off}{mm_off}",
+                    f"UTC{sign}{hh_off}:{mm_off}",
+                ]
+            tz_btn.click()
+            tz_dialog = page.locator("tp-yt-paper-dialog:visible").last
+            tz_dialog.wait_for(state="visible", timeout=5000)
+            tz_item = None
+            if tz_query.isdigit():
+                cand = tz_dialog.locator(f'tp-yt-paper-item[test-id="{tz_query}"]').first
+                if cand.count() > 0:
+                    tz_item = cand
+            else:
+                for needle in tz_candidates:
+                    cand = tz_dialog.locator("tp-yt-paper-item", has_text=needle).first
+                    if cand.count() > 0:
+                        tz_item = cand
+                        break
+            if tz_item is not None:
+                tz_item.scroll_into_view_if_needed()
+                tz_item.click()
+                page.wait_for_timeout(300)
+            else:
+                # Close timezone dialog safely without pressing Escape (which can close upload dialog)
+                header = dialog.locator(".header").first
+                if header.count() > 0 and header.is_visible():
+                    header.click(position={"x": 24, "y": 16})
+                page.wait_for_timeout(200)
 
 
 def _dismiss_studio_modals(page: Page) -> None:

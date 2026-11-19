@@ -171,6 +171,9 @@ class SettingsService:
                     "output_root": cfg.output_root,
                     "resolved_output_root": str(cfg.resolved_output_root()),
                 },
+                "publishing": {
+                    "default_hashtags": list(cfg.default_hashtags),
+                },
             }
 
     def update_settings(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -181,6 +184,7 @@ class SettingsService:
         voice_in = body.get("voice") if isinstance(body.get("voice"), dict) else {}
         media_in = body.get("media") if isinstance(body.get("media"), dict) else {}
         perf_in = body.get("performance") if isinstance(body.get("performance"), dict) else {}
+        pub_in = body.get("publishing") if isinstance(body.get("publishing"), dict) else {}
 
         with self._lock:
             cfg = self.settings
@@ -267,6 +271,24 @@ class SettingsService:
                 cfg.prefer_nvenc = bool(perf_in["prefer_nvenc"])
             if "output_root" in perf_in and isinstance(perf_in["output_root"], str):
                 cfg.output_root = perf_in["output_root"].strip()
+
+            # --- Publishing defaults ---
+            raw_default_hashtags = pub_in.get("default_hashtags", body.get("default_hashtags"))
+            if raw_default_hashtags is not None:
+                if not isinstance(raw_default_hashtags, list):
+                    raise ValueError("Danh sách hashtag mặc định phải là mảng.")
+                cleaned_tags: list[str] = []
+                seen_lower: set[str] = set()
+                for item in raw_default_hashtags:
+                    token = str(item or "").strip().lstrip("#").strip()
+                    if not token:
+                        continue
+                    key = token.lower()
+                    if key in seen_lower:
+                        continue
+                    seen_lower.add(key)
+                    cleaned_tags.append(token)
+                cfg.default_hashtags = cleaned_tags
 
             self._save_atomic_locked()
 

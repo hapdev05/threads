@@ -725,6 +725,75 @@ class TestProxyNormalizationAndMasking(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_proxy_url("not-a-valid-proxy")
 
+    def test_camoufox_provider_force_headed_restart_and_update(self):
+        from unittest.mock import patch
+        from threadstudio.services import camoufox_provider as cp
+
+        created_actors = []
+
+        class _StubActor:
+            def __init__(self, profile_id, user_data_dir, *, headless=False, proxy_cfg=None, os_name="macos"):
+                self.profile_id = profile_id
+                self.user_data_dir = user_data_dir
+                self.headless = headless
+                self.proxy_cfg = proxy_cfg
+                self.os_name = os_name
+                self.alive = False
+                self.stop_calls = 0
+                self.submitted = 0
+                created_actors.append(self)
+
+            def start(self, timeout=45.0):
+                self.alive = True
+
+            def is_alive(self):
+                return self.alive
+
+            def stop(self, timeout=15.0):
+                self.stop_calls += 1
+                self.alive = False
+
+            def submit(self, fn, timeout=None):
+                self.submitted += 1
+                return fn(None)
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(cp, "_CamoufoxActor", _StubActor):
+            prov = cp.CamoufoxProvider(profiles_root=Path(tmpdir))
+            prof = prov.create_profile("demo", proxy="1.2.3.4:8080:u:p", os_name="macos")
+
+            # Update while stopped works and preserves/updates fields
+            updated = prov.update_profile(prof.id, name="demo-2", os_name="linux")
+            self.assertEqual(updated.name, "demo-2")
+            self.assertEqual(updated.os_name, "linux")
+            self.assertEqual(updated.proxy_label, "http://u:••••@1.2.3.4:8080")
+
+            # Start headless
+            prov.start_profile(prof.id, headless=True)
+            self.assertEqual(len(created_actors), 1)
+            self.assertTrue(prov.is_running_headless(prof.id))
+
+            # Update while running is blocked
+            with self.assertRaises(RuntimeError):
+                prov.update_profile(prof.id, name="blocked")
+
+            # Requesting headless=False restarts headless actor into headed actor
+            prov.start_profile(prof.id, headless=False)
+            self.assertEqual(created_actors[0].stop_calls, 1)
+            self.assertEqual(len(created_actors), 2)
+            self.assertFalse(created_actors[1].headless)
+            self.assertFalse(prov.is_running_headless(prof.id))
+
+            # Requesting headless=False again reuses headed actor (no extra stop/start)
+            prov.start_profile(prof.id, headless=False)
+            self.assertEqual(len(created_actors), 2)
+            self.assertEqual(created_actors[1].stop_calls, 0)
+
+            # Background run_in_session with headless=None does NOT downgrade headed -> headless
+            res = prov.run_in_session(prof.id, lambda _ctx: "ok", auto_start=True, headless=None)
+            self.assertEqual(res, "ok")
+            self.assertEqual(len(created_actors), 2)
+            self.assertFalse(prov.is_running_headless(prof.id))
+
 
 class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
     async def get_application(self):
@@ -783,6 +852,7 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
                 self.start_calls: list[tuple[str, bool]] = []
                 self.visited_urls: list[str] = []
                 self.kill_all_called = False
+                self._running_headless: dict[str, bool] = {}
                 self._profiles: dict[str, BrowserProfile] = {
                     "cam-1": BrowserProfile(
                         id="cam-1",
@@ -842,19 +912,35 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
                     prof.os_name = os_name if os_name in ("macos", "windows", "linux") else "macos"
                 return prof
 
+            def is_running_headless(self, profile_id: str) -> bool | None:
+                prof = self._profiles.get(profile_id)
+                if not prof or not prof.is_running:
+                    return None
+                return self._running_headless.get(profile_id, False)
+
             def start_profile(self, profile_id: str, *, headless: bool | None = None) -> None:
                 if profile_id not in self._profiles:
                     raise KeyError(profile_id)
                 resolved = resolve_browser_headless(default=False) if headless is None else headless
+                prof = self._profiles[profile_id]
+                if prof.is_running:
+                    cur = self._running_headless.get(profile_id, False)
+                    if headless is False and cur:
+                        self.kill_profile(profile_id)
+                    else:
+                        return
                 self.start_calls.append((profile_id, resolved))
-                self._profiles[profile_id].is_running = True
+                prof.is_running = True
+                self._running_headless[profile_id] = resolved
 
             def kill_profile(self, profile_id: str) -> None:
                 if profile_id in self._profiles:
                     self._profiles[profile_id].is_running = False
+                self._running_headless.pop(profile_id, None)
 
             def kill_all(self) -> None:
                 self.kill_all_called = True
+                self._running_headless.clear()
                 for p in self._profiles.values():
                     p.is_running = False
 
@@ -982,15 +1068,39 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
         self.assertNotIn("TopSecret99", prof_beta["proxy_label"])
         self.assertTrue(prof_beta["has_proxy"])
 
-        # 3. Start profile with open_url respects BROWSER_HEADLESS from env (True, then False)
+        # 3. Normal Start respects BROWSER_HEADLESS=true from env
         start1 = await self.client.post(
             f"/api/profiles/{prof_beta['id']}/start",
-            json={"open_url": "https://studio.youtube.com"},
+            json={},
         )
         self.assertEqual(start1.status, 200)
-        self.assertTrue((await start1.json())["browser_headless"])
+        start1_data = await start1.json()
+        self.assertTrue(start1_data["browser_headless"])
+        self.assertFalse(start1_data["restarted_headed"])
         self.assertEqual(self.fake_cam.start_calls[-1], (prof_beta["id"], True))
+
+        # Quick Open popup passes headless=False -> restarts headless profile into headed mode
+        start_headed = await self.client.post(
+            f"/api/profiles/{prof_beta['id']}/start",
+            json={"open_url": "https://studio.youtube.com", "headless": False},
+        )
+        self.assertEqual(start_headed.status, 200)
+        start_headed_data = await start_headed.json()
+        self.assertFalse(start_headed_data["browser_headless"])
+        self.assertTrue(start_headed_data["restarted_headed"])
+        self.assertEqual(self.fake_cam.start_calls[-1], (prof_beta["id"], False))
         self.assertIn("https://studio.youtube.com", self.fake_cam.visited_urls)
+
+        # Quick Open again while already headed -> reuses headed session without restarting
+        start_headed_again = await self.client.post(
+            f"/api/profiles/{prof_beta['id']}/start",
+            json={"open_url": "https://www.tiktok.com/tiktokstudio", "headless": False},
+        )
+        self.assertEqual(start_headed_again.status, 200)
+        again_data = await start_headed_again.json()
+        self.assertFalse(again_data["browser_headless"])
+        self.assertFalse(again_data["restarted_headed"])
+        self.assertIn("https://www.tiktok.com/tiktokstudio", self.fake_cam.visited_urls)
 
         # Unsafe URL scheme rejected
         bad_url = await self.client.post(
@@ -999,12 +1109,12 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
         )
         self.assertEqual(bad_url.status, 400)
 
-        # Switch BROWSER_HEADLESS=false -> Threads login uses headless=False
-        os.environ["BROWSER_HEADLESS"] = "false"
+        # Even while BROWSER_HEADLESS=true, Threads login ALWAYS forces headed mode
         th_resp = await self.client.post("/api/profiles/threads-login")
         self.assertEqual(th_resp.status, 200)
         th_data = await th_resp.json()
         self.assertFalse(th_data["browser_headless"])
+        self.assertFalse(th_data["restarted_headed"])
         self.assertEqual(th_data["profile"]["name"], "threads")
         self.assertTrue(th_data["profile"]["is_threads_profile"])
         self.assertEqual(self.fake_cam.start_calls[-1][1], False)
@@ -1073,7 +1183,37 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
         self.assertEqual(del_ok.status, 200)
         self.assertEqual((await del_ok.json())["removed_channels"], 1)
 
-        # 5. Concurrent channel scan updates channels AND preserves existing 24h quota_exhausted_at!
+        # 4b. Channel settings PATCH (custom_hashtags, posting_schedule, topic_description) + validation
+        bad_sched = await self.client.patch(
+            "/api/channels/youtube:UC_QUOTA_KEEP",
+            json={"posting_schedule": ["25:99"]},
+        )
+        self.assertEqual(bad_sched.status, 400)
+
+        ch_patch = await self.client.patch(
+            "/api/channels/youtube:UC_QUOTA_KEEP",
+            json={
+                "custom_hashtags": ["#TamSu", "tamsu", "podcast"],
+                "posting_schedule": ["18:30", "2", "03:00", "2:00"],
+                "topic_description": "Kênh chia sẻ tâm sự đêm khuya",
+            },
+        )
+        self.assertEqual(ch_patch.status, 200)
+        patched_ch = (await ch_patch.json())["channel"]
+        self.assertEqual(patched_ch["custom_hashtags"], ["TamSu", "podcast"])
+        self.assertEqual(patched_ch["posting_schedule"], ["02:00", "03:00", "18:30"])
+        self.assertEqual(patched_ch["topic_description"], "Kênh chia sẻ tâm sự đêm khuya")
+
+        # Studio default hashtags via PUT /api/settings
+        put_studio = await self.client.put(
+            "/api/settings",
+            json={"publishing": {"default_hashtags": ["#Shorts", "shorts", "viral"]}},
+        )
+        self.assertEqual(put_studio.status, 200)
+        studio_data = await put_studio.json()
+        self.assertEqual(studio_data["publishing"]["default_hashtags"], ["Shorts", "viral"])
+
+        # 5. Concurrent channel scan updates channels AND preserves quota + user channel settings!
         scan_resp = await self.client.post(
             "/api/channels/scan",
             json={
@@ -1098,8 +1238,14 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
         by_uid = {c["uid"]: c for c in ch_list}
         self.assertEqual(by_uid["youtube:UC_QUOTA_KEEP"]["display_name"], "Updated Alpha YT")
         self.assertEqual(by_uid["youtube:UC_QUOTA_KEEP"]["extra"]["subscribers"], "15.2K subscribers")
-        # Crucial regression check: quota_exhausted must still be True after re-scan!
+        # Crucial regression check: quota_exhausted & channel settings must survive re-scan!
         self.assertTrue(by_uid["youtube:UC_QUOTA_KEEP"]["quota_exhausted"])
+        self.assertEqual(by_uid["youtube:UC_QUOTA_KEEP"]["custom_hashtags"], ["TamSu", "podcast"])
+        self.assertEqual(by_uid["youtube:UC_QUOTA_KEEP"]["posting_schedule"], ["02:00", "03:00", "18:30"])
+        self.assertEqual(
+            by_uid["youtube:UC_QUOTA_KEEP"]["topic_description"],
+            "Kênh chia sẻ tâm sự đêm khuya",
+        )
         self.assertIn("tiktok:tt_cam-1", by_uid)
 
         # Clear 24h quota manually via endpoint

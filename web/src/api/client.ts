@@ -2,6 +2,7 @@ import type {
   AccountSettingsDTO,
   BrowserProfileDTO,
   CreateProfilePayload,
+  UpdateChannelPayload,
   UpdateProfilePayload,
   GeminiTestResultDTO,
   GeneratedMetadataDTO,
@@ -329,12 +330,13 @@ export async function updateBrowserProfile(
 
 export async function startBrowserProfile(
   profileId: string,
-  options?: { provider_id?: string; open_url?: string }
+  options?: { provider_id?: string; open_url?: string; headless?: boolean }
 ): Promise<{
   ok: boolean;
   profile: BrowserProfileDTO;
   opened_url: string;
   browser_headless: boolean;
+  restarted_headed?: boolean;
 }> {
   const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}/start`, {
     method: "POST",
@@ -374,6 +376,7 @@ export async function openThreadsLoginSession(): Promise<{
   ok: boolean;
   profile: BrowserProfileDTO;
   browser_headless: boolean;
+  restarted_headed?: boolean;
   message: string;
 }> {
   const res = await fetch("/api/profiles/threads-login", {
@@ -387,6 +390,19 @@ export async function createManualChannel(
 ): Promise<SocialChannel> {
   const res = await fetch("/api/channels", {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ channel: SocialChannel }>(res);
+  return data.channel;
+}
+
+export async function updateChannelSettings(
+  uid: string,
+  payload: UpdateChannelPayload
+): Promise<SocialChannel> {
+  const res = await fetch(`/api/channels/${encodeURIComponent(uid)}`, {
+    method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });

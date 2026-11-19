@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Clapperboard,
@@ -31,8 +31,9 @@ import {
 } from "./api/client";
 import { AccountsPage } from "./components/AccountsPage";
 import { ChannelSelector } from "./components/ChannelSelector";
+import { canonicalHashtagKey } from "./components/HashtagInput";
 import { JobQueuePanel } from "./components/JobQueuePanel";
-import { MetadataForm } from "./components/MetadataForm";
+import { MetadataForm, validatePublishAt } from "./components/MetadataForm";
 import { ScriptReviewModal } from "./components/ScriptReviewModal";
 import { SettingsPage } from "./components/SettingsPage";
 import { ThreadsGeneratorPage } from "./components/ThreadsGeneratorPage";
@@ -103,6 +104,54 @@ export function App() {
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  const [dismissedDefaultHashtags, setDismissedDefaultHashtags] = useState<string[]>([]);
+
+  const studioDefaultHashtags = useMemo(
+    () => studioSettings?.publishing?.default_hashtags ?? [],
+    [studioSettings?.publishing?.default_hashtags]
+  );
+
+  // Reset temporarily dismissed default hashtags whenever switching videos or Studio defaults change
+  useEffect(() => {
+    setDismissedDefaultHashtags([]);
+  }, [selectedVideo?.source_type, selectedVideo?.source_id, studioDefaultHashtags]);
+
+  const activeDefaultHashtags = useMemo(() => {
+    const dismissedSet = new Set(dismissedDefaultHashtags.map((t) => canonicalHashtagKey(t)));
+    return studioDefaultHashtags.filter((t) => !dismissedSet.has(canonicalHashtagKey(t)));
+  }, [studioDefaultHashtags, dismissedDefaultHashtags]);
+
+  // Directly remove duplicate blue (video) hashtags from state whenever active default (amber) tags match
+  useEffect(() => {
+    if (activeDefaultHashtags.length === 0) return;
+    const defaultKeys = new Set(activeDefaultHashtags.map(canonicalHashtagKey).filter(Boolean));
+    setKeywords((prev) => {
+      const filtered = prev.filter((k) => !defaultKeys.has(canonicalHashtagKey(k)));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [activeDefaultHashtags, keywords]);
+
+  const mergedPublishKeywords = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const t of activeDefaultHashtags) {
+      const clean = t.trim().replace(/^#+/, "").trim();
+      if (!clean) continue;
+      const key = canonicalHashtagKey(clean);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    for (const k of keywords) {
+      const clean = k.trim().replace(/^#+/, "").trim();
+      if (!clean) continue;
+      const key = canonicalHashtagKey(clean);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    return out;
+  }, [activeDefaultHashtags, keywords]);
   const [quotaToasts, setQuotaToasts] = useState<
     { id: string; message: string; createdAt: number }[]
   >([]);
@@ -374,8 +423,28 @@ export function App() {
     setVisibility(preset.visibility);
   };
 
+  const toLocalIsoWithOffset = (dtLocal: string): string | null => {
+    const raw = (dtLocal || "").trim();
+    if (!raw) return null;
+    if (/[zZ]|[+-]\d{2}:\d{2}$/.test(raw)) return raw;
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    const offsetMin = -d.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const absMin = Math.abs(offsetMin);
+    const hh = String(Math.floor(absMin / 60)).padStart(2, "0");
+    const mm = String(absMin % 60).padStart(2, "0");
+    const withSec = raw.length === 16 ? `${raw}:00` : raw;
+    return `${withSec}${sign}${hh}:${mm}`;
+  };
+
   const handleSubmit = async () => {
     if (!selectedVideo || selectedUids.length === 0) return;
+    const scheduleErr = validatePublishAt(publishAt, selectedPlatforms, Date.now());
+    if (scheduleErr) {
+      setSubmitError(scheduleErr);
+      return;
+    }
     setSubmitError("");
     setSubmitting(true);
     try {
@@ -385,9 +454,9 @@ export function App() {
         channel_uids: selectedUids,
         title: title.trim() || selectedVideo.filename.replace(/\.[^.]+$/, ""),
         description,
-        keywords,
+        keywords: mergedPublishKeywords,
         visibility,
-        publish_at: publishAt || null,
+        publish_at: toLocalIsoWithOffset(publishAt),
         thumbnail_id: thumbnail?.thumbnail_id ?? null,
         dry_run: dryRun,
       });
@@ -528,8 +597,8 @@ export function App() {
             <Clapperboard size={20} />
           </div>
           <div>
-            <div className="brand-title">Threads Studio · Web Portal</div>
-            <div className="brand-sub">Tạo Video Threads, Quản Lý Kênh &amp; Đăng Đa Nền Tảng (Port 8081)</div>
+            <div className="brand-title">Threads Studio</div>
+            <div className="brand-sub">Tạo Video Threads, Quản Lý Kênh &amp; Đăng Đa Nền Tảng</div>
           </div>
         </div>
 
@@ -685,6 +754,8 @@ export function App() {
               title={title}
               description={description}
               keywords={keywords}
+              defaultHashtags={activeDefaultHashtags}
+              hasDismissedDefaultHashtags={dismissedDefaultHashtags.length > 0}
               visibility={visibility}
               publishAt={publishAt}
               dryRun={dryRun}
@@ -695,6 +766,12 @@ export function App() {
               onChangeTitle={setTitle}
               onChangeDescription={setDescription}
               onChangeKeywords={setKeywords}
+              onDismissDefaultHashtag={(tag) =>
+                setDismissedDefaultHashtags((prev) =>
+                  prev.some((t) => t.toLowerCase() === tag.toLowerCase()) ? prev : [...prev, tag]
+                )
+              }
+              onRestoreDefaultHashtags={() => setDismissedDefaultHashtags([])}
               onChangeVisibility={setVisibility}
               onChangePublishAt={setPublishAt}
               onChangeDryRun={setDryRun}

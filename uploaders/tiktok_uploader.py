@@ -297,42 +297,105 @@ def _set_schedule(page: Page, cfg: TikTokUploadConfig) -> None:
     _handle_modal(page, accept=True, timeout_ms=1500)
 
     picker = page.locator(".scheduled-picker").first
-    picker.wait_for(state="visible")
+    picker.wait_for(state="visible", timeout=10000)
 
-    if cfg.schedule_time:
-        hh, mm = cfg.schedule_time.split(":")
-        mm_rounded = f"{(int(mm) // 5) * 5:02d}"
-        time_input = picker.locator(".TUXFormField.TUXTextInput input.TUXTextInputCore-input[readonly]").nth(0)
-        time_input.click()
+    inputs = picker.locator(".TUXFormField.TUXTextInput input.TUXTextInputCore-input[readonly]")
+    time_input = inputs.nth(0)
+    date_input = inputs.nth(1)
 
-        time_popup = page.locator(".tiktok-timepicker-time-scroll-container").first
-        time_popup.wait_for(state="visible")
-        time_popup.locator(".tiktok-timepicker-option-text.tiktok-timepicker-left", has_text=hh).first.click()
-        time_popup.locator(".tiktok-timepicker-option-text.tiktok-timepicker-right", has_text=mm_rounded).first.click()
-        # Click outside to close time picker
-        picker.click(position={"x": 0, "y": 0})
-
+    # 1. Pick DATE first so future-day time slots are unlocked in the timepicker
     if cfg.schedule_date:
         target = datetime.strptime(cfg.schedule_date, "%Y-%m-%d")
-        date_input = picker.locator(".TUXFormField.TUXTextInput input.TUXTextInputCore-input[readonly]").nth(1)
-        current_str = date_input.input_value() or datetime.now().strftime("%Y-%m-%d")
-        current = datetime.strptime(current_str, "%Y-%m-%d")
+        current_str = (date_input.input_value() or "").strip() or datetime.now().strftime("%Y-%m-%d")
+        try:
+            current = datetime.strptime(current_str, "%Y-%m-%d")
+        except ValueError:
+            current = datetime.now()
         month_diff = (target.year - current.year) * 12 + (target.month - current.month)
 
+        date_input.scroll_into_view_if_needed()
         date_input.click()
         cal = page.locator(".calendar-wrapper").first
-        cal.wait_for(state="visible")
+        cal.wait_for(state="visible", timeout=5000)
 
         arrows = cal.locator(".month-header-wrapper span.arrow")
         if month_diff > 0:
             for _ in range(month_diff):
                 arrows.nth(1).click()
+                page.wait_for_timeout(200)
         elif month_diff < 0:
             for _ in range(-month_diff):
                 arrows.nth(0).click()
+                page.wait_for_timeout(200)
 
-        cal.locator(f'.day-span-container span.day.valid:text-is("{target.day}")').first.click()
-        cal.wait_for(state="hidden", timeout=3000)
+        day_opt = cal.locator(f'.day-span-container span.day.valid:text-is("{target.day}")').first
+        if day_opt.count() == 0:
+            raise RuntimeError(
+                f"Ngày hẹn giờ '{cfg.schedule_date}' không hợp lệ hoặc ngoài phạm vi cho phép của TikTok (tối đa 10 ngày)."
+            )
+        day_opt.click()
+        cal.wait_for(state="hidden", timeout=5000)
+        page.wait_for_timeout(200)
+
+    # 2. Pick TIME second using the two separate scroll containers (nth(0)=hour, nth(1)=minute)
+    if cfg.schedule_time:
+        hh_raw, mm_raw = cfg.schedule_time.split(":")
+        hh = f"{int(hh_raw):02d}"
+        mm_rounded = f"{(int(mm_raw) // 5) * 5:02d}"
+        expected_time = f"{hh}:{mm_rounded}"
+
+        time_input.scroll_into_view_if_needed()
+        time_input.click()
+
+        scroll_containers = page.locator(".tiktok-timepicker-time-scroll-container")
+        scroll_containers.nth(0).wait_for(state="visible", timeout=5000)
+        scroll_containers.nth(1).wait_for(state="visible", timeout=5000)
+        page.wait_for_timeout(200)
+
+        for col_idx, val, label in ((0, hh, "giờ"), (1, mm_rounded, "phút")):
+            col = scroll_containers.nth(col_idx)
+            opt = col.locator(f'.tiktok-timepicker-option-text:text-is("{val}")').first
+            if opt.count() == 0:
+                raise RuntimeError(
+                    f"Không tìm thấy mốc {label} '{val}' trong bộ chọn giờ TikTok (giờ hẹn phải cách hiện tại ít nhất 15 phút)."
+                )
+            is_disabled = opt.evaluate(
+                """(el) => {
+                    const item = el.closest('.tiktok-timepicker-option-item') || el.parentElement;
+                    const col = el.closest('.tiktok-timepicker-time-scroll-container');
+                    if (col) {
+                        const targetTop = el.offsetTop - (col.clientHeight / 2) + (el.clientHeight / 2);
+                        col.scrollTop = Math.max(0, targetTop);
+                    }
+                    const cls = (el.className || '') + ' ' + (item ? (item.className || '') : '');
+                    return /disabled/i.test(cls) || el.getAttribute('aria-disabled') === 'true';
+                }"""
+            )
+            if is_disabled:
+                raise RuntimeError(
+                    f"Mốc {label} '{val}' đang bị TikTok khóa (giờ hẹn đăng cần cách hiện tại ít nhất 15 phút)."
+                )
+            page.wait_for_timeout(150)
+            opt.click()
+            page.wait_for_timeout(250)
+
+        # Close timepicker popup cleanly
+        if scroll_containers.first.is_visible():
+            time_input.click()
+            page.wait_for_timeout(200)
+        if scroll_containers.first.is_visible():
+            caption = page.locator('[data-e2e="caption_container"]').first
+            if caption.count() > 0 and caption.is_visible():
+                caption.click(position={"x": 5, "y": 5})
+            else:
+                page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+
+        # Wait briefly for wheel animation debounce to settle on expected_time
+        for _ in range(10):
+            if (time_input.input_value() or "").strip() == expected_time:
+                break
+            page.wait_for_timeout(150)
 
 
 def _set_visibility(page: Page, visibility: str) -> str:

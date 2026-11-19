@@ -16,9 +16,14 @@ import type {
   BrowserProfileDTO,
   CreateProfilePayload,
   ManualChannelPayload,
+  SocialChannel,
   StartScanPayload,
+  UpdateChannelPayload,
   UpdateProfilePayload,
 } from "../types/api";
+import { ChannelAvatar } from "./ChannelAvatar";
+import { HashtagInput } from "./HashtagInput";
+import { ScheduleTimesInput } from "./ScheduleTimesInput";
 
 interface NativeModalProps {
   open: boolean;
@@ -258,7 +263,7 @@ export function CreateProfileModal({
   return (
     <NativeModal
       open={open}
-      title={isEdit ? "Chỉnh sửa Profile Camoufox" : "Tạo Profile Camoufox Mới"}
+      title={isEdit ? "Cài đặt Profile Camoufox" : "Tạo Profile Camoufox Mới"}
       onClose={onClose}
       maxWidth={480}
     >
@@ -1232,6 +1237,233 @@ export function DonutPlanNoticeModal({
           Đã bật trên Donut · Làm mới ngay
         </button>
       </div>
+    </NativeModal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Channel Settings Modal (Reuses NativeModal shell & shared HashtagInput)
+// ---------------------------------------------------------------------------
+
+interface ChannelSettingsModalProps {
+  channel: SocialChannel | null;
+  profileName?: string;
+  onClose: () => void;
+  onSave: (uid: string, payload: UpdateChannelPayload) => Promise<void>;
+}
+
+export function ChannelSettingsModal({
+  channel,
+  profileName,
+  onClose,
+  onSave,
+}: ChannelSettingsModalProps) {
+  const [displayName, setDisplayName] = useState("");
+  const [handle, setHandle] = useState("");
+  const [customHashtags, setCustomHashtags] = useState<string[]>([]);
+  const [postingSchedule, setPostingSchedule] = useState<string[]>([]);
+  const [topicDescription, setTopicDescription] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (channel) {
+      setDisplayName(channel.display_name || "");
+      setHandle(channel.handle || "");
+      const extraTags = Array.isArray(channel.custom_hashtags)
+        ? channel.custom_hashtags
+        : Array.isArray(channel.extra?.custom_hashtags)
+          ? (channel.extra?.custom_hashtags as string[])
+          : [];
+      const extraSched = Array.isArray(channel.posting_schedule)
+        ? channel.posting_schedule
+        : Array.isArray(channel.extra?.posting_schedule)
+          ? (channel.extra?.posting_schedule as string[])
+          : [];
+      const extraTopic =
+        typeof channel.topic_description === "string"
+          ? channel.topic_description
+          : typeof channel.extra?.topic_description === "string"
+            ? (channel.extra?.topic_description as string)
+            : "";
+      setCustomHashtags(extraTags);
+      setPostingSchedule(extraSched);
+      setTopicDescription(extraTopic);
+      setError("");
+    }
+  }, [channel]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!channel) return;
+    if (!displayName.trim()) {
+      setError("Tên kênh không được để trống.");
+      return;
+    }
+    setError("");
+    setSaving(true);
+    try {
+      await onSave(channel.uid, {
+        display_name: displayName.trim(),
+        handle: handle.trim(),
+        custom_hashtags: customHashtags,
+        posting_schedule: postingSchedule,
+        topic_description: topicDescription.trim(),
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không thể lưu cài đặt kênh.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const followersText =
+    typeof channel?.extra?.followers === "string" && channel.extra.followers
+      ? channel.extra.followers
+      : typeof channel?.extra?.subscribers === "string" && channel.extra.subscribers
+        ? channel.extra.subscribers
+        : "";
+
+  return (
+    <NativeModal
+      open={Boolean(channel)}
+      title="Cài đặt Kênh Mạng Xã Hội"
+      onClose={onClose}
+      maxWidth={540}
+    >
+      {channel && (
+        <form onSubmit={(e) => void handleSubmit(e)}>
+          <div className="modal-body">
+            {/* Read-only channel summary card */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 12,
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "var(--bg-soft, rgba(148, 163, 184, 0.08))",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <ChannelAvatar
+                name={channel.display_name}
+                avatarUrl={channel.avatar_url}
+                size={40}
+              />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className={`platform-tag platform-${channel.platform}`}>
+                    {channel.platform_label}
+                  </span>
+                  <span style={{ fontWeight: 700, fontSize: 13.5 }}>{channel.display_name}</span>
+                  {followersText && <span className="stat-pill">{followersText}</span>}
+                </div>
+                <div
+                  className="dim"
+                  style={{
+                    marginTop: 4,
+                    fontSize: 11.5,
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "4px 12px",
+                  }}
+                >
+                  <span>ID: {channel.account_id}</span>
+                  <span>
+                    Profile: {profileName || channel.profile_id} [{channel.provider_id}]
+                  </span>
+                  <span>Trạng thái: {channel.status || "active"}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="two-col">
+              <div>
+                <label className="field-label" htmlFor="ch-setting-name">
+                  <span>Tên hiển thị *</span>
+                </label>
+                <input
+                  id="ch-setting-name"
+                  className="input"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="field-label" htmlFor="ch-setting-handle">
+                  <span>Handle</span>
+                </label>
+                <input
+                  id="ch-setting-handle"
+                  className="input"
+                  placeholder="@handle"
+                  value={handle}
+                  onChange={(e) => setHandle(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="ch-setting-hashtags">
+                <span>Hashtag tùy chỉnh của kênh</span>
+                <span className="dim">Chip xanh lá · Enter hoặc dấu phẩy để thêm</span>
+              </label>
+              <HashtagInput
+                id="ch-setting-hashtags"
+                tags={customHashtags}
+                onChange={setCustomHashtags}
+                variant="green"
+                placeholder="tamsu, podcast, kenh_rieng..."
+              />
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="ch-setting-schedule">
+                <span>Danh sách lịch đăng (giờ trong ngày)</span>
+                <span className="dim">VD: 2, 3, 18:30</span>
+              </label>
+              <ScheduleTimesInput
+                id="ch-setting-schedule"
+                times={postingSchedule}
+                onChange={setPostingSchedule}
+              />
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="ch-setting-topic">
+                <span>Chủ đề nội dung của kênh</span>
+              </label>
+              <textarea
+                id="ch-setting-topic"
+                className="textarea"
+                rows={3}
+                placeholder="Mô tả kênh này chuyên đăng nội dung về những chủ đề nào (VD: tâm sự tình cảm, góc nhìn công sở, chia sẻ tài chính cá nhân...)"
+                value={topicDescription}
+                onChange={(e) => setTopicDescription(e.target.value)}
+              />
+            </div>
+
+            {error && <div className="alert-error">{error}</div>}
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn" onClick={onClose} disabled={saving}>
+              Hủy
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={saving || !displayName.trim()}
+            >
+              {saving ? <Loader2 size={15} className="spin" /> : <Check size={15} />}
+              {saving ? "Đang lưu..." : "Lưu cài đặt"}
+            </button>
+          </div>
+        </form>
+      )}
     </NativeModal>
   );
 }

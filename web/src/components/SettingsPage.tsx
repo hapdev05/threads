@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cpu,
   FolderOpen,
+  Hash,
   KeyRound,
   Loader2,
   Mic,
@@ -30,6 +31,7 @@ import type {
   VoiceAssignMode,
   VoiceOptionDTO,
 } from "../types/api";
+import { HashtagInput } from "./HashtagInput";
 
 interface SettingsPageProps {
   initialSettings?: StudioSettingsDTO | null;
@@ -150,6 +152,7 @@ export function SettingsPage({ initialSettings, onSettingsSaved }: SettingsPageP
   const [maxRenderWorkers, setMaxRenderWorkers] = useState(2);
   const [preferNvenc, setPreferNvenc] = useState(true);
   const [outputRoot, setOutputRoot] = useState("");
+  const [defaultHashtags, setDefaultHashtags] = useState<string[]>([]);
 
   const vieneuAvailable = Boolean(vieneuInstalled || vieneuEndpoint.trim());
 
@@ -194,6 +197,7 @@ export function SettingsPage({ initialSettings, onSettingsSaved }: SettingsPageP
     setMaxRenderWorkers(dto.performance.max_render_workers);
     setPreferNvenc(dto.performance.prefer_nvenc);
     setOutputRoot(dto.performance.output_root || dto.performance.resolved_output_root || "");
+    setDefaultHashtags(dto.publishing?.default_hashtags ?? []);
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -384,6 +388,9 @@ export function SettingsPage({ initialSettings, onSettingsSaved }: SettingsPageP
           max_render_workers: maxRenderWorkers,
           prefer_nvenc: preferNvenc,
           output_root: outputRoot,
+        },
+        publishing: {
+          default_hashtags: defaultHashtags,
         },
       });
       setGeminiApiKeyInput("");
@@ -1105,6 +1112,37 @@ export function SettingsPage({ initialSettings, onSettingsSaved }: SettingsPageP
                   );
                 })}
               </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Publishing Default Hashtags Card */}
+        <section className="card" style={{ gridColumn: "1 / -1" }}>
+          <div className="card-header">
+            <div className="card-title">
+              <Hash size={17} style={{ color: "#fbbf24" }} />
+              Hashtag Mặc Định (Cấu hình Đăng bài)
+            </div>
+            <span className="dim">
+              {defaultHashtags.length} hashtag mặc định
+            </span>
+          </div>
+          <div className="card-body">
+            <label className="field-label" htmlFor="studio-default-hashtags">
+              <span>Danh sách Hashtag mặc định (nhấn Enter hoặc dấu phẩy để thêm)</span>
+              <span className="dim">Hiển thị đầu tiên với chip màu vàng ở trang Đăng bài</span>
+            </label>
+            <HashtagInput
+              id="studio-default-hashtags"
+              tags={defaultHashtags}
+              onChange={setDefaultHashtags}
+              variant="amber"
+              placeholder="shorts, viral, xuhuong..."
+            />
+            <div className="dim" style={{ marginTop: 6 }}>
+              Các hashtag này sẽ tự động hiển thị đầu tiên tại ô Hashtag ở giao diện Nội dung &amp;
+              Cấu hình Đăng bài (có thể bấm × gỡ tạm cho từng video, và tự động lọc trùng với hashtag
+              riêng của video).
             </div>
           </div>
         </section>

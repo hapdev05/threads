@@ -17,13 +17,13 @@ import {
   KeyRound,
   Layers,
   Loader2,
-  Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
+  Settings,
   ShieldCheck,
   Square,
   Terminal,
@@ -49,6 +49,7 @@ import {
   startChannelScan,
   updateAccountSettings,
   updateBrowserProfile,
+  updateChannelSettings,
 } from "../api/client";
 import type {
   AccountSettingsDTO,
@@ -60,9 +61,11 @@ import type {
   ScanStateDTO,
   SocialChannel,
   StartScanPayload,
+  UpdateChannelPayload,
   UpdateProfilePayload,
 } from "../types/api";
 import {
+  ChannelSettingsModal,
   ConfirmDeleteProfileModal,
   CreateProfileModal,
   DonutPlanNoticeModal,
@@ -206,6 +209,7 @@ export function AccountsPage({
   const [showDonutConfig, setShowDonutConfig] = useState(false);
   const [deletingProfile, setDeletingProfile] = useState<BrowserProfileDTO | null>(null);
   const [editingProfile, setEditingProfile] = useState<BrowserProfileDTO | null>(null);
+  const [editingChannel, setEditingChannel] = useState<SocialChannel | null>(null);
   const [donut402Notice, setDonut402Notice] = useState<{ name: string; detail: string } | null>(
     null
   );
@@ -514,19 +518,34 @@ export function AccountsPage({
     setProfilesSnap(snap);
   };
 
-  const handleStartProfile = async (profile: BrowserProfileDTO, openUrl?: string) => {
+  const handleUpdateChannelSettings = async (uid: string, payload: UpdateChannelPayload) => {
+    const updated = await updateChannelSettings(uid, payload);
+    showToast("success", `Đã lưu cài đặt kênh '${updated.display_name}'.`);
+    onRefreshChannels();
+  };
+
+  const handleStartProfile = async (
+    profile: BrowserProfileDTO,
+    openUrl?: string,
+    options?: { headless?: boolean }
+  ) => {
     setRowBusy((prev) => ({ ...prev, [profile.id]: "starting" }));
     try {
       const res = await startBrowserProfile(profile.id, {
         provider_id: profile.provider_id,
         open_url: openUrl,
+        ...(typeof options?.headless === "boolean" ? { headless: options.headless } : {}),
       });
       const modeNote = res.browser_headless ? "chế độ ẩn (.env)" : "cửa sổ hiển thị";
       showToast(
         "success",
-        openUrl
-          ? `Đã mở '${profile.name}' (${modeNote}) tại ${new URL(openUrl).hostname}.`
-          : `Đã bật profile '${profile.name}' (${modeNote}).`
+        res.restarted_headed
+          ? openUrl
+            ? `Đã khởi động lại '${profile.name}' sang chế độ hiển thị tại ${new URL(openUrl).hostname}.`
+            : `Đã khởi động lại '${profile.name}' sang chế độ hiển thị.`
+          : openUrl
+            ? `Đã mở '${profile.name}' (${modeNote}) tại ${new URL(openUrl).hostname}.`
+            : `Đã bật profile '${profile.name}' (${modeNote}).`
       );
       const snap = await fetchProfiles(activeProviderId);
       setProfilesSnap(snap);
@@ -1378,6 +1397,16 @@ export function AccountsPage({
                           )}
                           <button
                             type="button"
+                            className="btn btn-sm"
+                            aria-label={`Cài đặt kênh ${ch.display_name}`}
+                            title="Cài đặt kênh, hashtag tùy chỉnh, lịch đăng & chủ đề"
+                            onClick={() => setEditingChannel(ch)}
+                          >
+                            <Settings size={12} />
+                            Setting
+                          </button>
+                          <button
+                            type="button"
                             className="btn btn-sm btn-ghost"
                             style={{ color: "var(--danger)" }}
                             aria-label={`Xóa kênh ${ch.display_name}`}
@@ -1566,7 +1595,7 @@ export function AccountsPage({
                     <tr>
                       <th
                         scope="col"
-                        style={{ minWidth: 210 }}
+                        style={{ minWidth: 170 }}
                         aria-sort={prSort.key === "name" ? prSort.dir : undefined}
                       >
                         <button
@@ -1606,7 +1635,7 @@ export function AccountsPage({
                           {renderSortIcon(prSort.key === "channels", prSort.dir)}
                         </button>
                       </th>
-                      <th scope="col" style={{ width: 210 }}>
+                      <th scope="col" style={{ width: 100 }}>
                         Proxy
                       </th>
                       <th
@@ -1623,7 +1652,7 @@ export function AccountsPage({
                           {renderSortIcon(prSort.key === "last_launch", prSort.dir)}
                         </button>
                       </th>
-                      <th scope="col" style={{ width: 280 }}>
+                      <th scope="col" style={{ width: 400 }}>
                         Thao tác
                       </th>
                     </tr>
@@ -1776,18 +1805,18 @@ export function AccountsPage({
                                   disabled={prof.is_running || Boolean(busyState)}
                                   aria-label={
                                     prof.is_running
-                                      ? "Hãy Kill profile trước khi chỉnh sửa"
-                                      : `Chỉnh sửa profile ${prof.name}`
+                                      ? "Hãy Kill profile trước khi cài đặt"
+                                      : `Cài đặt profile ${prof.name}`
                                   }
                                   title={
                                     prof.is_running
-                                      ? "Hãy Kill profile trước khi chỉnh sửa"
-                                      : "Chỉnh sửa tên, proxy & OS"
+                                      ? "Hãy Kill profile trước khi cài đặt"
+                                      : "Cài đặt tên, proxy & OS"
                                   }
                                   onClick={() => setEditingProfile(prof)}
                                 >
-                                  <Pencil size={12} />
-                                  Edit
+                                  <Settings size={12} />
+                                  Setting
                                 </button>
                               )}
 
@@ -1840,7 +1869,7 @@ export function AccountsPage({
               onClick={() => {
                 const targetProf = openQuickMenu.profile;
                 setOpenQuickMenu(null);
-                void handleStartProfile(targetProf, item.url);
+                void handleStartProfile(targetProf, item.url, { headless: false });
               }}
             >
               <ExternalLink size={12} />
@@ -1884,6 +1913,15 @@ export function AccountsPage({
         }}
         onCreate={handleCreateProfile}
         onUpdate={handleUpdateProfile}
+      />
+
+      <ChannelSettingsModal
+        channel={editingChannel}
+        profileName={
+          editingChannel ? resolveChannelProfileLabel(editingChannel).name : undefined
+        }
+        onClose={() => setEditingChannel(null)}
+        onSave={handleUpdateChannelSettings}
       />
 
       <ManualChannelModal

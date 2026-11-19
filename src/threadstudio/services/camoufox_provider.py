@@ -351,12 +351,41 @@ class CamoufoxProvider:
         if target.exists():
             shutil.rmtree(target)
 
-    def _get_or_start_actor(self, profile_id: str, *, headless: bool = False) -> _CamoufoxActor:
+    def is_running_headless(self, profile_id: str) -> bool | None:
+        """Return True/False if the profile actor is alive, or None if not running."""
         with self._lock:
             self._prune_dead_actors()
             actor = self._actors.get(profile_id)
             if actor is not None and actor.is_alive():
-                return actor
+                return bool(actor.headless)
+            return None
+
+    def _get_or_start_actor(
+        self,
+        profile_id: str,
+        *,
+        headless: bool = False,
+        force_headed: bool = False,
+    ) -> _CamoufoxActor:
+        actor_to_stop: _CamoufoxActor | None = None
+        with self._lock:
+            self._prune_dead_actors()
+            actor = self._actors.get(profile_id)
+            if actor is not None and actor.is_alive():
+                if force_headed and actor.headless:
+                    actor_to_stop = self._actors.pop(profile_id, None)
+                else:
+                    return actor
+
+        if actor_to_stop is not None:
+            actor_to_stop.stop()
+
+        with self._lock:
+            self._prune_dead_actors()
+            actor = self._actors.get(profile_id)
+            if actor is not None and actor.is_alive():
+                if not (force_headed and actor.headless):
+                    return actor
 
             meta = self._read_meta(profile_id)
             if not meta:
@@ -378,8 +407,9 @@ class CamoufoxProvider:
             return actor
 
     def start_profile(self, profile_id: str, *, headless: bool | None = None) -> None:
+        force_headed = headless is False
         resolved = resolve_browser_headless(default=False) if headless is None else headless
-        self._get_or_start_actor(profile_id, headless=resolved)
+        self._get_or_start_actor(profile_id, headless=resolved, force_headed=force_headed)
 
     def kill_profile(self, profile_id: str) -> None:
         with self._lock:
@@ -402,14 +432,16 @@ class CamoufoxProvider:
         auto_start: bool = True,
         headless: bool | None = None,
     ) -> T:
+        force_headed = headless is False
         with self._lock:
             self._prune_dead_actors()
             actor = self._actors.get(profile_id)
 
-        if actor is None or not actor.is_alive():
-            if not auto_start:
+        needs_restart = actor is not None and actor.is_alive() and force_headed and actor.headless
+        if actor is None or not actor.is_alive() or needs_restart:
+            if not auto_start and not needs_restart:
                 raise RuntimeError(f"Camoufox profile '{profile_id}' chưa được bật.")
             resolved = resolve_browser_headless(default=False) if headless is None else headless
-            actor = self._get_or_start_actor(profile_id, headless=resolved)
+            actor = self._get_or_start_actor(profile_id, headless=resolved, force_headed=force_headed)
 
         return actor.submit(task)
