@@ -1089,6 +1089,35 @@ def create_app(
             return web.json_response({"error": f"Không thể tạo profile: {exc}"}, status=500)
         return web.json_response({"profile": created}, status=201)
 
+    async def handle_update_profile(request: web.Request) -> web.Response:
+        profile_id = request.match_info["profile_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "JSON body không hợp lệ."}, status=400)
+
+        name = str(body["name"]).strip() if "name" in body and body["name"] is not None else None
+        proxy = str(body["proxy"]).strip() if "proxy" in body and body["proxy"] is not None else None
+        os_name = str(body["os_name"]).strip() if "os_name" in body and body["os_name"] is not None else None
+        provider_id = str(body.get("provider_id", "")).strip() or None
+
+        try:
+            updated = await asyncio.to_thread(
+                acct_mgr.update_profile,
+                profile_id,
+                name=name,
+                proxy=proxy,
+                os_name=os_name,
+                provider_id=provider_id,
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except (ValueError, RuntimeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Không thể cập nhật profile: {exc}"}, status=500)
+        return web.json_response({"profile": updated})
+
     async def handle_start_profile(request: web.Request) -> web.Response:
         profile_id = request.match_info["profile_id"]
         try:
@@ -1355,6 +1384,7 @@ def create_app(
     app.router.add_put("/api/accounts/settings", handle_put_account_settings)
     app.router.add_get("/api/profiles", handle_list_profiles)
     app.router.add_post("/api/profiles", handle_create_profile)
+    app.router.add_patch("/api/profiles/{profile_id}", handle_update_profile)
     app.router.add_post("/api/profiles/threads-login", handle_threads_login)
     app.router.add_post("/api/profiles/{profile_id}/start", handle_start_profile)
     app.router.add_post("/api/profiles/{profile_id}/kill", handle_kill_profile)

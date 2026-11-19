@@ -17,6 +17,7 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -47,6 +48,7 @@ import {
   startBrowserProfile,
   startChannelScan,
   updateAccountSettings,
+  updateBrowserProfile,
 } from "../api/client";
 import type {
   AccountSettingsDTO,
@@ -58,6 +60,7 @@ import type {
   ScanStateDTO,
   SocialChannel,
   StartScanPayload,
+  UpdateProfilePayload,
 } from "../types/api";
 import {
   ConfirmDeleteProfileModal,
@@ -202,6 +205,7 @@ export function AccountsPage({
   const [showScanModal, setShowScanModal] = useState(false);
   const [showDonutConfig, setShowDonutConfig] = useState(false);
   const [deletingProfile, setDeletingProfile] = useState<BrowserProfileDTO | null>(null);
+  const [editingProfile, setEditingProfile] = useState<BrowserProfileDTO | null>(null);
   const [donut402Notice, setDonut402Notice] = useState<{ name: string; detail: string } | null>(
     null
   );
@@ -496,6 +500,16 @@ export function AccountsPage({
       provider_id: activeProviderId,
     });
     showToast("success", `Đã tạo profile Camoufox '${created.name}'.`);
+    const snap = await fetchProfiles(activeProviderId);
+    setProfilesSnap(snap);
+  };
+
+  const handleUpdateProfile = async (profileId: string, payload: UpdateProfilePayload) => {
+    const updated = await updateBrowserProfile(profileId, {
+      ...payload,
+      provider_id: activeProviderId,
+    });
+    showToast("success", `Đã cập nhật profile Camoufox '${updated.name}'.`);
     const snap = await fetchProfiles(activeProviderId);
     setProfilesSnap(snap);
   };
@@ -1758,6 +1772,28 @@ export function AccountsPage({
                               {profilesSnap?.supports_profile_crud && (
                                 <button
                                   type="button"
+                                  className="btn btn-sm"
+                                  disabled={prof.is_running || Boolean(busyState)}
+                                  aria-label={
+                                    prof.is_running
+                                      ? "Hãy Kill profile trước khi chỉnh sửa"
+                                      : `Chỉnh sửa profile ${prof.name}`
+                                  }
+                                  title={
+                                    prof.is_running
+                                      ? "Hãy Kill profile trước khi chỉnh sửa"
+                                      : "Chỉnh sửa tên, proxy & OS"
+                                  }
+                                  onClick={() => setEditingProfile(prof)}
+                                >
+                                  <Pencil size={12} />
+                                  Edit
+                                </button>
+                              )}
+
+                              {profilesSnap?.supports_profile_crud && (
+                                <button
+                                  type="button"
                                   className="btn btn-sm btn-ghost"
                                   style={{ color: "var(--danger)" }}
                                   disabled={prof.is_running || Boolean(busyState)}
@@ -1840,9 +1876,14 @@ export function AccountsPage({
 
       {/* Modals */}
       <CreateProfileModal
-        open={showCreateProfile}
-        onClose={() => setShowCreateProfile(false)}
+        open={showCreateProfile || Boolean(editingProfile)}
+        editingProfile={editingProfile}
+        onClose={() => {
+          setShowCreateProfile(false);
+          setEditingProfile(null);
+        }}
         onCreate={handleCreateProfile}
+        onUpdate={handleUpdateProfile}
       />
 
       <ManualChannelModal

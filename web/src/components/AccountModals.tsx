@@ -17,6 +17,7 @@ import type {
   CreateProfilePayload,
   ManualChannelPayload,
   StartScanPayload,
+  UpdateProfilePayload,
 } from "../types/api";
 
 interface NativeModalProps {
@@ -173,27 +174,45 @@ function previewProxyFormat(raw: string): { valid: boolean; masked: string; hint
 
 interface CreateProfileModalProps {
   open: boolean;
+  editingProfile?: BrowserProfileDTO | null;
   onClose: () => void;
   onCreate: (payload: CreateProfilePayload) => Promise<void>;
+  onUpdate?: (profileId: string, payload: UpdateProfilePayload) => Promise<void>;
 }
 
-export function CreateProfileModal({ open, onClose, onCreate }: CreateProfileModalProps) {
+export function CreateProfileModal({
+  open,
+  editingProfile,
+  onClose,
+  onCreate,
+  onUpdate,
+}: CreateProfileModalProps) {
+  const isEdit = Boolean(editingProfile);
   const [name, setName] = useState("");
   const [proxy, setProxy] = useState("");
+  const [clearProxy, setClearProxy] = useState(false);
   const [osName, setOsName] = useState<"macos" | "windows" | "linux">("macos");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (open) {
-      setName("");
+      setName(editingProfile ? editingProfile.name : "");
       setProxy("");
-      setOsName("macos");
+      setClearProxy(false);
+      setOsName(
+        editingProfile?.os_name === "windows" || editingProfile?.os_name === "linux"
+          ? editingProfile.os_name
+          : "macos"
+      );
       setError("");
     }
-  }, [open]);
+  }, [open, editingProfile]);
 
-  const proxyCheck = useMemo(() => previewProxyFormat(proxy), [proxy]);
+  const proxyCheck = useMemo(
+    () => (clearProxy ? { valid: true, masked: "", hint: "" } : previewProxyFormat(proxy)),
+    [proxy, clearProxy]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -208,17 +227,41 @@ export function CreateProfileModal({ open, onClose, onCreate }: CreateProfileMod
     setError("");
     setSaving(true);
     try {
-      await onCreate({ name: name.trim(), proxy: proxy.trim(), os_name: osName });
+      if (isEdit && editingProfile && onUpdate) {
+        const payload: UpdateProfilePayload = {
+          name: name.trim(),
+          os_name: osName,
+        };
+        if (clearProxy) {
+          payload.proxy = "";
+        } else if (proxy.trim()) {
+          payload.proxy = proxy.trim();
+        }
+        await onUpdate(editingProfile.id, payload);
+      } else {
+        await onCreate({ name: name.trim(), proxy: proxy.trim(), os_name: osName });
+      }
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Không thể tạo Profile.");
+      setError(
+        err instanceof Error
+          ? err.message
+          : isEdit
+            ? "Không thể cập nhật Profile."
+            : "Không thể tạo Profile."
+      );
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <NativeModal open={open} title="Tạo Profile Camoufox Mới" onClose={onClose} maxWidth={480}>
+    <NativeModal
+      open={open}
+      title={isEdit ? "Chỉnh sửa Profile Camoufox" : "Tạo Profile Camoufox Mới"}
+      onClose={onClose}
+      maxWidth={480}
+    >
       <form onSubmit={(e) => void handleSubmit(e)}>
         <div className="modal-body">
           <div>
@@ -243,11 +286,41 @@ export function CreateProfileModal({ open, onClose, onCreate }: CreateProfileMod
             <input
               id="prof-proxy-input"
               className="input"
-              placeholder="ip:port:user:pass hoặc http://user:pass@ip:port"
+              placeholder={
+                isEdit && editingProfile?.has_proxy && !clearProxy
+                  ? `Đang dùng: ${editingProfile.proxy_label} — nhập mới để đổi`
+                  : "ip:port:user:pass hoặc http://user:pass@ip:port"
+              }
               value={proxy}
-              onChange={(e) => setProxy(e.target.value)}
+              disabled={clearProxy}
+              onChange={(e) => {
+                setClearProxy(false);
+                setProxy(e.target.value);
+              }}
             />
-            {proxy.trim() ? (
+            {clearProxy ? (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: 12,
+                  color: "var(--warning, #f59e0b)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <span>⚠ Sẽ xóa proxy và chuyển sang kết nối Direct IP.</span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ padding: "2px 8px", fontSize: 11 }}
+                  onClick={() => setClearProxy(false)}
+                >
+                  Hoàn tác
+                </button>
+              </div>
+            ) : proxy.trim() ? (
               <div
                 style={{
                   marginTop: 6,
@@ -256,6 +329,30 @@ export function CreateProfileModal({ open, onClose, onCreate }: CreateProfileMod
                 }}
               >
                 {proxyCheck.valid ? `✓ Sẽ lưu: ${proxyCheck.masked}` : `⚠ ${proxyCheck.hint}`}
+              </div>
+            ) : isEdit && editingProfile?.has_proxy ? (
+              <div
+                className="dim"
+                style={{
+                  marginTop: 6,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <span>Giữ nguyên proxy hiện tại ({editingProfile.proxy_label}).</span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ padding: "2px 8px", fontSize: 11, color: "var(--danger)" }}
+                  onClick={() => {
+                    setProxy("");
+                    setClearProxy(true);
+                  }}
+                >
+                  Xóa proxy
+                </button>
               </div>
             ) : (
               <div className="dim" style={{ marginTop: 5 }}>
@@ -300,8 +397,20 @@ export function CreateProfileModal({ open, onClose, onCreate }: CreateProfileMod
             className="btn btn-primary"
             disabled={saving || !name.trim() || !proxyCheck.valid}
           >
-            {saving ? <Loader2 size={15} className="spin" /> : <Plus size={15} />}
-            {saving ? "Đang tạo..." : "Tạo Profile"}
+            {saving ? (
+              <Loader2 size={15} className="spin" />
+            ) : isEdit ? (
+              <Check size={15} />
+            ) : (
+              <Plus size={15} />
+            )}
+            {saving
+              ? isEdit
+                ? "Đang lưu..."
+                : "Đang tạo..."
+              : isEdit
+                ? "Lưu thay đổi"
+                : "Tạo Profile"}
           </button>
         </div>
       </form>

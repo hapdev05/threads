@@ -299,6 +299,49 @@ class CamoufoxProvider:
             raw=meta,
         )
 
+    def update_profile(
+        self,
+        profile_id: str,
+        *,
+        name: str | None = None,
+        proxy: str | None = None,
+        os_name: str | None = None,
+    ) -> BrowserProfile:
+        with self._lock:
+            self._prune_dead_actors()
+            if profile_id in self._actors:
+                raise RuntimeError("Hãy Kill profile trước khi chỉnh sửa.")
+
+            meta = self._read_meta(profile_id)
+            if not meta:
+                raise KeyError(f"Không tìm thấy Camoufox profile: {profile_id}")
+
+            if name is not None:
+                clean_name = name.strip()
+                if not clean_name:
+                    raise ValueError("Tên profile không được để trống.")
+                meta["name"] = clean_name
+
+            if proxy is not None:
+                meta["proxy"] = normalize_proxy_string(proxy) if proxy.strip() else ""
+
+            if os_name is not None:
+                meta["os"] = os_name if os_name in ("macos", "windows", "linux") else "macos"
+
+            self._write_meta(profile_id, meta)
+
+        proxy_str = str(meta.get("proxy") or "").strip()
+        return BrowserProfile(
+            id=str(meta.get("id") or profile_id),
+            name=str(meta.get("name") or profile_id),
+            provider_id=self.provider_id,
+            is_running=False,
+            proxy_label=mask_proxy_label(proxy_str),
+            last_launch=meta.get("last_launch"),
+            os_name=str(meta.get("os") or "macos"),
+            raw=meta,
+        )
+
     def delete_profile(self, profile_id: str) -> None:
         with self._lock:
             self._prune_dead_actors()

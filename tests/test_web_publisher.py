@@ -817,6 +817,31 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
                     raise RuntimeError("Hãy Kill profile trước khi xóa.")
                 self._profiles.pop(profile_id, None)
 
+            def update_profile(
+                self,
+                profile_id: str,
+                *,
+                name: str | None = None,
+                proxy: str | None = None,
+                os_name: str | None = None,
+            ) -> BrowserProfile:
+                prof = self._profiles.get(profile_id)
+                if not prof:
+                    raise KeyError(profile_id)
+                if prof.is_running:
+                    raise RuntimeError("Hãy Kill profile trước khi chỉnh sửa.")
+                if name is not None:
+                    clean_name = name.strip()
+                    if not clean_name:
+                        raise ValueError("Tên profile không được để trống.")
+                    prof.name = clean_name
+                if proxy is not None:
+                    norm_proxy = normalize_proxy_string(proxy) if proxy.strip() else ""
+                    prof.proxy_label = mask_proxy_label(norm_proxy)
+                if os_name is not None:
+                    prof.os_name = os_name if os_name in ("macos", "windows", "linux") else "macos"
+                return prof
+
             def start_profile(self, profile_id: str, *, headless: bool | None = None) -> None:
                 if profile_id not in self._profiles:
                     raise KeyError(profile_id)
@@ -1003,8 +1028,46 @@ class TestWebAccountsAndProfilesAPI(AioHTTPTestCase):
         del_running = await self.client.delete(f"/api/profiles/{prof_beta['id']}")
         self.assertEqual(del_running.status, 400)
 
+        edit_running = await self.client.patch(
+            f"/api/profiles/{prof_beta['id']}",
+            json={"name": "Beta Running"},
+        )
+        self.assertEqual(edit_running.status, 400)
+
         kill_resp = await self.client.post(f"/api/profiles/{prof_beta['id']}/kill")
         self.assertEqual(kill_resp.status, 200)
+
+        # Edit profile name & os_name without proxy -> preserves existing proxy
+        edit_keep_proxy = await self.client.patch(
+            f"/api/profiles/{prof_beta['id']}",
+            json={"name": "Beta Edited", "os_name": "linux"},
+        )
+        self.assertEqual(edit_keep_proxy.status, 200)
+        edited_prof = (await edit_keep_proxy.json())["profile"]
+        self.assertEqual(edited_prof["name"], "Beta Edited")
+        self.assertEqual(edited_prof["os_name"], "linux")
+        self.assertEqual(edited_prof["proxy_label"], "http://myuser:••••@103.55.66.77:8080")
+        self.assertTrue(edited_prof["has_proxy"])
+
+        # Edit proxy -> masks new password; clear proxy -> Direct
+        edit_new_proxy = await self.client.patch(
+            f"/api/profiles/{prof_beta['id']}",
+            json={"proxy": "10.0.0.2:9090:newuser:NewSecret1"},
+        )
+        self.assertEqual(edit_new_proxy.status, 200)
+        self.assertEqual(
+            (await edit_new_proxy.json())["profile"]["proxy_label"],
+            "http://newuser:••••@10.0.0.2:9090",
+        )
+
+        edit_clear_proxy = await self.client.patch(
+            f"/api/profiles/{prof_beta['id']}",
+            json={"proxy": ""},
+        )
+        self.assertEqual(edit_clear_proxy.status, 200)
+        cleared_prof = (await edit_clear_proxy.json())["profile"]
+        self.assertEqual(cleared_prof["proxy_label"], "Direct")
+        self.assertFalse(cleared_prof["has_proxy"])
 
         del_ok = await self.client.delete(f"/api/profiles/{prof_beta['id']}?delete_channels=1")
         self.assertEqual(del_ok.status, 200)

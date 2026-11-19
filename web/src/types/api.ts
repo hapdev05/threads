@@ -456,6 +456,13 @@ export interface CreateProfilePayload {
   provider_id?: string;
 }
 
+export interface UpdateProfilePayload {
+  name?: string;
+  proxy?: string;
+  os_name?: "macos" | "windows" | "linux";
+  provider_id?: string;
+}
+
 export interface StartScanPayload {
   provider_id?: string;
   profile_ids?: string[];

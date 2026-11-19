@@ -2,6 +2,7 @@ import type {
   AccountSettingsDTO,
   BrowserProfileDTO,
   CreateProfilePayload,
+  UpdateProfilePayload,
   GeminiTestResultDTO,
   GeneratedMetadataDTO,
   GeneratedVideoItem,
@@ -306,6 +307,19 @@ export async function createBrowserProfile(
 ): Promise<BrowserProfileDTO> {
   const res = await fetch("/api/profiles", {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJson<{ profile: BrowserProfileDTO }>(res);
+  return data.profile;
+}
+
+export async function updateBrowserProfile(
+  profileId: string,
+  payload: UpdateProfilePayload
+): Promise<BrowserProfileDTO> {
+  const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}`, {
+    method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });

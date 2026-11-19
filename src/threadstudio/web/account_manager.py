@@ -370,6 +370,28 @@ class AccountManager:
         self._emit("profiles_updated", snap)
         return serialize_profile(created)
 
+    def update_profile(
+        self,
+        profile_id: str,
+        *,
+        name: str | None = None,
+        proxy: str | None = None,
+        os_name: str | None = None,
+        provider_id: str | None = None,
+    ) -> dict[str, Any]:
+        prov = self._resolve_provider(provider_id)
+        if not prov.supports_profile_crud or not hasattr(prov, "update_profile"):
+            raise ValueError(f"Browser engine '{prov.display_name}' không hỗ trợ chỉnh sửa profile trực tiếp qua API.")
+        updated: BrowserProfile = prov.update_profile(  # type: ignore[attr-defined]
+            profile_id,
+            name=name,
+            proxy=proxy,
+            os_name=os_name,
+        )
+        snap = self.list_profiles_snapshot(prov.provider_id)
+        self._emit("profiles_updated", snap)
+        return serialize_profile(updated)
+
     def start_profile(
         self,
         profile_id: str,
