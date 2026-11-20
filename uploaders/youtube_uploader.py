@@ -1187,7 +1187,7 @@ def upload_youtube_video(page: Page, cfg: UploadConfig) -> UploadResult:
             if done_btn.get_attribute("aria-disabled") != "true" and not done_btn.is_disabled():
                 break
             page.wait_for_timeout(1000)
-        actor.think_pause(0.6, 1.4)
+        actor.review_before_submit()
         actor.click(done_btn)
         if cfg.enable_warmup:
             actor.cooldown("youtube")

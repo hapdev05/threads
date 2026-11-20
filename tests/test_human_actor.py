@@ -42,7 +42,8 @@ class _FakeKeyboard:
 
     def down(self, key: str) -> None:
         self.events.append(("down", key))
-        self.buffer.append(key)
+        if key != "Shift":
+            self.buffer.append(key)
 
     def up(self, key: str) -> None:
         self.events.append(("up", key))
@@ -135,8 +136,59 @@ class TestHumanActor(unittest.TestCase):
         center_hits = sum(1 for x, y in coords if abs(x - 160.0) < 0.01 and abs(y - 220.0) < 0.01)
         self.assertEqual(center_hits, 0)
         self.assertGreater(statistics.stdev(sleeps), 0.0)
-        # Camoufox engine issues 1 mouse.move per click (delegating curve to C++)
-        self.assertEqual(len(page.mouse.moves), 80)
+        # Camoufox engine issues 1 primary move per click (+ occasional 1-2px micro-tremor)
+        self.assertGreaterEqual(len(page.mouse.moves), 80)
+
+    def test_real_shift_modifier_and_opposite_hand_rollover(self) -> None:
+        page = _FakePage("firefox")
+        persona = HumanPersona.generate(seed="biometric-kb")
+        persona.typo_rate = 0.0
+        persona.rollover_prob = 1.0  # Force rollover on opposite-hand bigrams
+        actor = HumanActor(page, persona, rng=random.Random(55), sleep_fn=lambda _: None)
+
+        sample = "The #Test and their"
+        mode = actor.type_text(None, sample, allow_typos=False, paste_threshold=200)
+        self.assertEqual(mode, "typed")
+        self.assertEqual(page.keyboard.text, sample)
+
+        # Verify Shift down/up wraps uppercase/symbol characters cleanly and never sticks
+        shift_downs = [e for e in page.keyboard.events if e == ("down", "Shift")]
+        shift_ups = [e for e in page.keyboard.events if e == ("up", "Shift")]
+        self.assertEqual(len(shift_downs), 3)  # 'T', '#', 'T'
+        self.assertEqual(len(shift_ups), 3)
+
+        # Verify at least one N-key rollover occurred (two consecutive 'down' events before 'up')
+        has_rollover = any(
+            page.keyboard.events[i][0] == "down"
+            and page.keyboard.events[i][1] != "Shift"
+            and page.keyboard.events[i + 1][0] == "down"
+            and page.keyboard.events[i + 1][1] != "Shift"
+            for i in range(len(page.keyboard.events) - 1)
+        )
+        self.assertTrue(has_rollover)
+
+    def test_long_move_overshoot_and_micro_tremor(self) -> None:
+        page = _FakePage("firefox")
+        persona = HumanPersona.generate(seed="overshoot-test")
+        persona.overshoot_prob = 1.0
+        persona.micro_tremor_prob = 1.0
+        actor = HumanActor(page, persona, rng=random.Random(9), sleep_fn=lambda _: None)
+
+        # First click sets starting mouse pos on left side
+        actor.click(_FakeLocator({"x": 40.0, "y": 100.0, "width": 80.0, "height": 40.0}), ensure_visible=False)
+        moves_before = len(page.mouse.moves)
+
+        # Long move (> 260px) should trigger overshoot + target + micro-tremor (3 moves)
+        actor.click(_FakeLocator({"x": 700.0, "y": 420.0, "width": 100.0, "height": 44.0}), ensure_visible=False)
+        self.assertEqual(len(page.mouse.moves) - moves_before, 3)
+
+    def test_review_before_submit_moves_and_pauses(self) -> None:
+        page = _FakePage("firefox")
+        sleeps: list[float] = []
+        actor = HumanActor(page, rng=random.Random(3), sleep_fn=sleeps.append)
+        actor.review_before_submit()
+        self.assertGreaterEqual(len(page.mouse.moves), 1)
+        self.assertGreaterEqual(sum(sleeps), 0.5)
 
     def test_chromium_engine_generates_multi_step_bezier_path(self) -> None:
         page = _FakePage("chromium")

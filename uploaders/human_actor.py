@@ -57,6 +57,18 @@ _QWERTY_NEIGHBORS: dict[str, str] = {
 
 _SHIFT_CHARS = set('ABCDEFGHIJKLMNOPQRSTUVWXYZ~!@#$%^&*()_+{}|:"<>?')
 _PAUSE_PUNCTUATION = set(".,!?;:\n")
+_LEFT_HAND_KEYS = set("qwertasdfgzxcvb12345")
+_RIGHT_HAND_KEYS = set("yuiophjklnm67890")
+_FINGER_MAP: dict[str, int] = {
+    "q": 0, "a": 0, "z": 0, "1": 0,
+    "w": 1, "s": 1, "x": 1, "2": 1,
+    "e": 2, "d": 2, "c": 2, "3": 2,
+    "r": 3, "f": 3, "v": 3, "t": 3, "g": 3, "b": 3, "4": 3, "5": 3,
+    "y": 4, "h": 4, "n": 4, "u": 4, "j": 4, "m": 4, "6": 4, "7": 4,
+    "i": 5, "k": 5, "8": 5,
+    "o": 6, "l": 6, "9": 6,
+    "p": 7, "0": 7,
+}
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -90,6 +102,9 @@ class HumanPersona:
     scroll_burst_steps_range: tuple[int, int] = (4, 7)
     scroll_reverse_prob: float = 0.14
     think_scale: float = 1.0
+    overshoot_prob: float = 0.28
+    rollover_prob: float = 0.28
+    micro_tremor_prob: float = 0.45
     warmup_enabled: bool = True
     warmup_seconds_range: tuple[int, int] = (20, 45)
     cooldown_seconds_range: tuple[int, int] = (12, 25)
@@ -127,6 +142,9 @@ class HumanPersona:
             scroll_burst_steps_range=(steps_lo, steps_hi),
             scroll_reverse_prob=round(rng.uniform(0.08, 0.20), 2),
             think_scale=round(rng.uniform(0.85, 1.20), 2),
+            overshoot_prob=round(rng.uniform(0.20, 0.36), 2),
+            rollover_prob=round(rng.uniform(0.20, 0.38), 2),
+            micro_tremor_prob=round(rng.uniform(0.35, 0.58), 2),
             warmup_enabled=True,
             warmup_seconds_range=(warm_lo, warm_hi),
             cooldown_seconds_range=(cool_lo, cool_hi),
@@ -170,6 +188,9 @@ class HumanPersona:
             scroll_burst_steps_range=_pair("scroll_burst_steps_range", defaults.scroll_burst_steps_range),
             scroll_reverse_prob=float(data.get("scroll_reverse_prob", defaults.scroll_reverse_prob)),
             think_scale=float(data.get("think_scale", defaults.think_scale)),
+            overshoot_prob=float(data.get("overshoot_prob", defaults.overshoot_prob)),
+            rollover_prob=float(data.get("rollover_prob", defaults.rollover_prob)),
+            micro_tremor_prob=float(data.get("micro_tremor_prob", defaults.micro_tremor_prob)),
             warmup_enabled=bool(data.get("warmup_enabled", defaults.warmup_enabled)),
             warmup_seconds_range=_pair("warmup_seconds_range", defaults.warmup_seconds_range),
             cooldown_seconds_range=_pair("cooldown_seconds_range", defaults.cooldown_seconds_range),
@@ -262,14 +283,19 @@ class HumanActor:
     def _select_all_shortcut(self) -> str:
         return "Meta+a" if sys.platform == "darwin" else "Control+a"
 
-    def _move_mouse(self, tx: float, ty: float) -> None:
+    def _fitts_duration_ms(self, dist: float, target_width: float = 48.0) -> float:
+        """Estimate human pointing movement duration via Fitts's Law: MT = a + b * log2(2D/W + 1)."""
+        idx_diff = math.log2(2.0 * max(dist, 1.0) / max(target_width, 8.0) + 1.0)
+        return _clamp(95.0 + 115.0 * idx_diff, 140.0, 1400.0)
+
+    def _move_segment(self, tx: float, ty: float, *, target_width: float = 48.0) -> None:
         if self.engine == "camoufox" or not self.enabled:
             # Camoufox handles curved trajectories natively in C++ when humanize=True
             self.page.mouse.move(tx, ty)
             self._mouse_pos = (tx, ty)
             return
 
-        # Chromium / Donut fallback: Cubic Bezier curve with ease-out timing
+        # Chromium / Wayfern / Donut fallback: Cubic Bezier curve paced by Fitts's Law
         vw, vh = self._viewport()
         if self._mouse_pos is None:
             sx = self._rng.uniform(vw * 0.25, vw * 0.75)
@@ -278,7 +304,9 @@ class HumanActor:
             sx, sy = self._mouse_pos
 
         dist = math.hypot(tx - sx, ty - sy)
-        steps = int(_clamp(dist / 28.0, 12, 28))
+        fitts_ms = self._fitts_duration_ms(dist, target_width=target_width)
+        steps = int(_clamp(dist / 24.0, 12, 32))
+        step_ms = fitts_ms / max(steps, 1)
 
         dx, dy = tx - sx, ty - sy
         perp_x, perp_y = -dy, dx
@@ -294,15 +322,43 @@ class HumanActor:
 
         for i in range(1, steps + 1):
             raw_t = i / steps
-            # Ease-out cubic for natural deceleration near target
-            t = 1.0 - ((1.0 - raw_t) ** 3)
+            # Minimum-jerk 5th-order polynomial profile: 10t^3 - 15t^4 + 6t^5
+            t = (10.0 * (raw_t ** 3)) - (15.0 * (raw_t ** 4)) + (6.0 * (raw_t ** 5))
             mt = 1.0 - t
             bx = (mt ** 3) * sx + 3 * (mt ** 2) * t * c1x + 3 * mt * (t ** 2) * c2x + (t ** 3) * tx
             by = (mt ** 3) * sy + 3 * (mt ** 2) * t * c1y + 3 * mt * (t ** 2) * c2y + (t ** 3) * ty
             self.page.mouse.move(bx, by)
-            self._sleep_ms(self._rng.uniform(5.0, 16.0))
+            self._sleep_ms(step_ms * self._rng.uniform(0.7, 1.3))
 
         self._mouse_pos = (tx, ty)
+
+    def _move_mouse(
+        self,
+        tx: float,
+        ty: float,
+        *,
+        target_width: float = 48.0,
+        allow_overshoot: bool = True,
+    ) -> None:
+        if (
+            self.enabled
+            and allow_overshoot
+            and self._mouse_pos is not None
+            and self.persona.overshoot_prob > 0
+        ):
+            sx, sy = self._mouse_pos
+            dist = math.hypot(tx - sx, ty - sy)
+            if dist > 260.0 and self._rng.random() < self.persona.overshoot_prob:
+                vw, vh = self._viewport()
+                ux, uy = (tx - sx) / dist, (ty - sy) / dist
+                over_px = self._rng.uniform(8.0, 22.0)
+                lateral_px = self._rng.uniform(-6.0, 6.0)
+                ox = _clamp(tx + ux * over_px - uy * lateral_px, 4.0, max(10.0, vw - 4.0))
+                oy = _clamp(ty + uy * over_px + ux * lateral_px, 4.0, max(10.0, vh - 4.0))
+                self._move_segment(ox, oy, target_width=target_width)
+                self._sleep_ms(self._rng.uniform(35.0, 85.0))
+
+        self._move_segment(tx, ty, target_width=target_width)
 
     def think_pause(self, min_s: float = 0.5, max_s: float = 1.6) -> float:
         """Sleep for a log-normally distributed human reaction/thinking pause."""
@@ -429,7 +485,7 @@ class HumanActor:
         tx = float(box["x"]) + w * rx
         ty = float(box["y"]) + h * ry
 
-        self._move_mouse(tx, ty)
+        self._move_mouse(tx, ty, target_width=min(w, h))
         h_lo, h_hi = self.persona.click_hover_ms_range
         self._sleep_ms(self._rng.uniform(h_lo, h_hi))
 
@@ -440,7 +496,17 @@ class HumanActor:
             min_ms=42.0,
             max_ms=175.0,
         )
-        self._sleep_ms(dwell_ms)
+        # Physiological micro-tremor (1-2px) while pressing the mouse button
+        if min(w, h) >= 18.0 and self._rng.random() < self.persona.micro_tremor_prob:
+            half = dwell_ms * self._rng.uniform(0.35, 0.65)
+            self._sleep_ms(half)
+            jx = _clamp(tx + self._rng.uniform(-1.6, 1.6), float(box["x"]) + 2.0, float(box["x"]) + w - 2.0)
+            jy = _clamp(ty + self._rng.uniform(-1.6, 1.6), float(box["y"]) + 2.0, float(box["y"]) + h - 2.0)
+            self.page.mouse.move(jx, jy)
+            self._mouse_pos = (jx, jy)
+            self._sleep_ms(max(10.0, dwell_ms - half))
+        else:
+            self._sleep_ms(dwell_ms)
         self.page.mouse.up()
         return (tx, ty)
 
@@ -455,28 +521,55 @@ class HumanActor:
             min_ms=32.0,
             max_ms=135.0,
         )
+        needs_shift = ch in _SHIFT_CHARS
+        if needs_shift:
+            self.page.keyboard.down("Shift")
+            self._sleep_ms(self._rng.uniform(22.0, 58.0))
         try:
             self.page.keyboard.down(ch)
             self._sleep_ms(hold_ms)
             self.page.keyboard.up(ch)
         except Exception:
             self.page.keyboard.press(ch)
+        finally:
+            if needs_shift:
+                self._sleep_ms(self._rng.uniform(25.0, 68.0))
+                self.page.keyboard.up("Shift")
+
+    def _same_hand_and_finger(self, c1: str, c2: str) -> tuple[bool, bool]:
+        l1, l2 = c1.lower(), c2.lower()
+        both_left = l1 in _LEFT_HAND_KEYS and l2 in _LEFT_HAND_KEYS
+        both_right = l1 in _RIGHT_HAND_KEYS and l2 in _RIGHT_HAND_KEYS
+        opposite_hands = (
+            (l1 in _LEFT_HAND_KEYS and l2 in _RIGHT_HAND_KEYS)
+            or (l1 in _RIGHT_HAND_KEYS and l2 in _LEFT_HAND_KEYS)
+        )
+        same_finger = (
+            l1 != l2
+            and l1 in _FINGER_MAP
+            and l2 in _FINGER_MAP
+            and _FINGER_MAP[l1] == _FINGER_MAP[l2]
+        )
+        return opposite_hands, same_finger
 
     def _type_human_ascii(self, text: str, *, allow_typos: bool = True) -> None:
         base_ms = 12000.0 / max(15.0, self.persona.typing_wpm)
         i = 0
         n = len(text)
+        prev_ch = ""
         while i < n:
             ch = text[i]
             lower = ch.lower()
 
             # Occasional QWERTY neighbor typo + natural correction
+            did_typo = False
             if (
                 allow_typos
                 and self.persona.typo_rate > 0
                 and lower in _QWERTY_NEIGHBORS
                 and self._rng.random() < self.persona.typo_rate
             ):
+                did_typo = True
                 wrong = self._rng.choice(_QWERTY_NEIGHBORS[lower])
                 if ch.isupper():
                     wrong = wrong.upper()
@@ -497,10 +590,53 @@ class HumanActor:
                     self.page.keyboard.press("Backspace")
                 self._sleep_ms(self._rng.uniform(75.0, 155.0))
 
+            # Opposite-hand Key-Rollover (N-key overlap): press next key before releasing current key
+            if (
+                not did_typo
+                and i + 1 < n
+                and ch not in _SHIFT_CHARS
+                and text[i + 1] not in _SHIFT_CHARS
+                and ch != "\n"
+                and text[i + 1] != "\n"
+                and self._same_hand_and_finger(ch, text[i + 1])[0]
+                and self._rng.random() < self.persona.rollover_prob
+            ):
+                nxt = text[i + 1]
+                hold1 = self._lognormal_ms(self.persona.key_hold_ms_mean, sigma=self.persona.key_hold_ms_sigma, min_ms=32.0, max_ms=120.0)
+                hold2 = self._lognormal_ms(self.persona.key_hold_ms_mean, sigma=self.persona.key_hold_ms_sigma, min_ms=32.0, max_ms=120.0)
+                overlap = self._rng.uniform(16.0, 44.0)
+                try:
+                    self.page.keyboard.down(ch)
+                    self._sleep_ms(max(18.0, hold1 - overlap))
+                    self.page.keyboard.down(nxt)
+                    self._sleep_ms(overlap)
+                    self.page.keyboard.up(ch)
+                    self._sleep_ms(max(18.0, hold2 - overlap))
+                    self.page.keyboard.up(nxt)
+                except Exception:
+                    self.page.keyboard.press(ch)
+                    self.page.keyboard.press(nxt)
+
+                flight_ms = self._lognormal_ms(base_ms * 0.80, sigma=0.32, min_ms=30.0, max_ms=380.0)
+                if nxt == " ":
+                    flight_ms += self._rng.uniform(35.0, 140.0)
+                elif nxt in _PAUSE_PUNCTUATION:
+                    flight_ms += self._rng.uniform(90.0, 260.0)
+                self._sleep_ms(flight_ms)
+                prev_ch = nxt
+                i += 2
+                continue
+
             self._press_single_char(ch)
 
-            # Inter-key flight time
+            # Inter-key flight time adjusted by hand alternation & same-finger penalty
             flight_ms = self._lognormal_ms(base_ms, sigma=0.34, min_ms=35.0, max_ms=480.0)
+            if prev_ch:
+                opp_hand, same_finger = self._same_hand_and_finger(prev_ch, ch)
+                if opp_hand:
+                    flight_ms *= 0.78
+                elif same_finger:
+                    flight_ms += self._rng.uniform(35.0, 75.0)
             if ch in _SHIFT_CHARS:
                 flight_ms += self._rng.uniform(25.0, 75.0)
             if ch == " ":
@@ -508,6 +644,7 @@ class HumanActor:
             elif ch in _PAUSE_PUNCTUATION:
                 flight_ms += self._rng.uniform(90.0, 280.0)
             self._sleep_ms(flight_ms)
+            prev_ch = ch
             i += 1
 
     def _insert_text_safely(self, text: str, *, is_contenteditable: bool = False) -> None:
@@ -604,6 +741,19 @@ class HumanActor:
             elapsed += max(0.5, pause + 0.35)
             if self._rng.random() < 0.35:
                 self.idle_drift()
+
+    def review_before_submit(self) -> None:
+        """Simulate a brief human glance/hesitation over the form before clicking Publish/Post."""
+        if not self.enabled:
+            return
+        vw, vh = self._viewport()
+        try:
+            rx = self._rng.uniform(vw * 0.25, vw * 0.68)
+            ry = self._rng.uniform(vh * 0.20, vh * 0.48)
+            self._move_mouse(rx, ry, allow_overshoot=False)
+        except Exception:
+            pass
+        self.think_pause(0.9, 2.2)
 
     def warmup(self, platform: str = "generic", *, duration_sec: float | None = None) -> None:
         """Lightweight selector-free session warm-up (idle drift + scroll reading)."""

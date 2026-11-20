@@ -564,7 +564,7 @@ def upload_tiktok_video(page: Page, cfg: TikTokUploadConfig) -> TikTokUploadResu
     # 5. Post / Schedule
     if not cfg.dry_run:
         post_btn = page.locator('button[data-e2e="post_video_button"]').first
-        actor.think_pause(0.7, 1.6)
+        actor.review_before_submit()
         actor.click(post_btn)
         # Handle any confirmation modal (e.g. "Continue to post?" while checks run)
         _handle_modal(page, accept=True, timeout_ms=3000)
