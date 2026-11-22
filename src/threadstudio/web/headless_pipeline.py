@@ -18,9 +18,21 @@ from ..ai.text_normalizer import normalize_segments_batch
 from ..core.config import AppSettings
 from ..core.models import JobStage, VideoJob
 from ..render.ffmpeg_compositor import RenderAbortedError, compose_final_video
-from ..scrapers.threads_scraper import parse_manual_script, scrape_threads_url
+from ..scrapers.threads_scraper import parse_manual_script
 from ..tts.router import TTSAbortedError, TTSRouter, format_tts_error, wav_duration_sec
 from .card_renderer_skia import render_cards_for_job_skia
+from .v2.card_renderer import render_thread_cards_v2
+from .v2.models import ScrapedThread
+from .v2.pipeline_bridge import (
+    apply_chunk_tts_results,
+    build_chunk_tts_segments,
+    compile_v2_timeline_step,
+    ensure_web_v2_script_step,
+    render_v2_timeline_step,
+    scraped_thread_to_segments,
+    sync_segments_back_to_thread,
+)
+from .v2.scraper import scrape_threads_v2
 
 logger = logging.getLogger("threadstudio.web")
 
@@ -443,14 +455,16 @@ class HeadlessPipelineManager:
                     if job.manual_script.strip():
                         slug, segments = parse_manual_script(job.manual_script)
                     else:
-                        slug, segments = scrape_threads_url(
+                        scraped_tree = scrape_threads_v2(
                             job.source_url,
-                            profile_dir=self.settings.user_data_dir() / "threads_profile",
                             media_cache_dir=out_dir / "media-cache",
                             comment_mode=job.comment_mode,
                             max_comments=job.max_comments,
                             on_progress=_on_scrape_progress,
                         )
+                        scraped_tree.save_json(out_dir / "thread_tree.json")
+                        slug = scraped_tree.slug
+                        segments = scraped_thread_to_segments(scraped_tree)
 
                     self._check_abort(job_id, token)
                     job.title_slug = slug
@@ -666,28 +680,58 @@ class HeadlessPipelineManager:
                     self._emit_job_changed(job_id)
 
                     router = self._make_tts_router()
-                    router.assign_voices(job.segments, job.selected_voices, job.voice_assign_mode)
-                    job.ensure_root_first()
-                    render_cards_for_job_skia(job.segments, job.layout, out_dir / "styled-cards")
+                    tree_json = out_dir / "thread_tree.json"
+                    if tree_json.is_file():
+                        scraped_tree = ScrapedThread.load_json(tree_json)
+                        sync_segments_back_to_thread(scraped_tree, job.segments)
+                        render_thread_cards_v2(scraped_tree, job.layout, out_dir / "styled-cards")
+                        chunk_segs = build_chunk_tts_segments(scraped_tree)
+                        router.assign_voices(chunk_segs, job.selected_voices, job.voice_assign_mode)
 
-                    def _on_tts_progress(done_n: int, total_n: int) -> None:
-                        if not self._is_token_current(job_id, token):
-                            return
-                        ratio = (done_n / total_n) if total_n > 0 else 1.0
-                        job.progress_pct = max(job.progress_pct, round(62.0 + ratio * 18.0, 1))
-                        job.status_detail = f"Đang tạo giọng đọc AI ({done_n}/{total_n} đoạn)..."
-                        job.update_step("tts", "running", f"{done_n}/{total_n} đoạn")
-                        self._emit_job_changed(job_id)
+                        def _on_tts_progress_v2(done_n: int, total_n: int) -> None:
+                            if not self._is_token_current(job_id, token):
+                                return
+                            ratio = (done_n / total_n) if total_n > 0 else 1.0
+                            job.progress_pct = max(job.progress_pct, round(62.0 + ratio * 18.0, 1))
+                            job.status_detail = f"Đang tạo giọng đọc AI ({done_n}/{total_n} đoạn)..."
+                            job.update_step("tts", "running", f"{done_n}/{total_n} đoạn")
+                            self._emit_job_changed(job_id)
 
-                    total_dur = router.synthesize_segments_parallel(
-                        job.segments,
-                        audio_dir,
-                        speed=job.voice_speed,
-                        max_workers=max(1, min(3, self.settings.max_tts_workers)),
-                        on_progress=_on_tts_progress,
-                        reuse_existing=True,
-                        should_abort=lambda: not self._is_token_current(job_id, token),
-                    )
+                        total_dur = router.synthesize_segments_parallel(
+                            chunk_segs,
+                            audio_dir,
+                            speed=job.voice_speed,
+                            max_workers=max(1, min(3, self.settings.max_tts_workers)),
+                            on_progress=_on_tts_progress_v2,
+                            reuse_existing=True,
+                            should_abort=lambda: not self._is_token_current(job_id, token),
+                        )
+                        apply_chunk_tts_results(scraped_tree, chunk_segs)
+                        scraped_tree.save_json(tree_json)
+                        enabled_count = len(chunk_segs)
+                    else:
+                        router.assign_voices(job.segments, job.selected_voices, job.voice_assign_mode)
+                        job.ensure_root_first()
+                        render_cards_for_job_skia(job.segments, job.layout, out_dir / "styled-cards")
+
+                        def _on_tts_progress(done_n: int, total_n: int) -> None:
+                            if not self._is_token_current(job_id, token):
+                                return
+                            ratio = (done_n / total_n) if total_n > 0 else 1.0
+                            job.progress_pct = max(job.progress_pct, round(62.0 + ratio * 18.0, 1))
+                            job.status_detail = f"Đang tạo giọng đọc AI ({done_n}/{total_n} đoạn)..."
+                            job.update_step("tts", "running", f"{done_n}/{total_n} đoạn")
+                            self._emit_job_changed(job_id)
+
+                        total_dur = router.synthesize_segments_parallel(
+                            job.segments,
+                            audio_dir,
+                            speed=job.voice_speed,
+                            max_workers=max(1, min(3, self.settings.max_tts_workers)),
+                            on_progress=_on_tts_progress,
+                            reuse_existing=True,
+                            should_abort=lambda: not self._is_token_current(job_id, token),
+                        )
                     self._check_abort(job_id, token)
                     tts_summary = f"{enabled_count} đoạn · {total_dur:.1f}s"
                     job.progress_pct = max(job.progress_pct, 81.0)
@@ -695,6 +739,35 @@ class HeadlessPipelineManager:
                     job.update_step("tts", "done", tts_summary)
                     job.append_log(f"Hoàn tất giọng đọc AI ({tts_summary}).")
                     self._emit_job_changed(job_id, persist=True)
+
+            # =========================================================
+            # STAGE 3.5: Compile Declarative Flat Timeline Script (V2)
+            # =========================================================
+            self._check_abort(job_id, token)
+            ensure_web_v2_script_step(job)
+            tree_json = out_dir / "thread_tree.json"
+            timeline_script_json = out_dir / "timeline_script.json"
+            if tree_json.is_file():
+                script_already_done = (
+                    self._step_status(job, "script") == "done" and timeline_script_json.is_file()
+                )
+                if not script_already_done:
+                    job.progress_pct = max(job.progress_pct, 82.0)
+                    job.status_detail = "Đang biên dịch kịch bản timeline (tọa độ & thời lượng)..."
+                    job.update_step("script", "running", "Đang tính tọa độ & timeline...")
+                    job.append_log("Bắt đầu biên dịch file kịch bản phẳng timeline_script.json...")
+                    self._emit_job_changed(job_id)
+
+                    scraped_tree = ScrapedThread.load_json(tree_json)
+                    compiled_script = compile_v2_timeline_step(job, scraped_tree, out_dir)
+                    script_summary = f"{len(compiled_script.items)} lớp · {compiled_script.total_duration:.1f}s"
+                    job.progress_pct = max(job.progress_pct, 84.0)
+                    job.status_detail = f"Đã tạo kịch bản ({script_summary})"
+                    job.update_step("script", "done", script_summary)
+                    job.append_log(f"Hoàn tất kịch bản timeline_script.json ({script_summary}).")
+                    self._emit_job_changed(job_id, persist=True)
+            else:
+                job.update_step("script", "skipped", "Kịch bản thủ công")
 
             # =========================================================
             # STAGE 4: FFmpeg GPU/CPU Video Composition
@@ -706,7 +779,7 @@ class HeadlessPipelineManager:
             with self._render_sem:
                 self._check_abort(job_id, token)
                 job.stage = JobStage.RENDERING.value
-                job.progress_pct = max(job.progress_pct, 84.0)
+                job.progress_pct = max(job.progress_pct, 85.0)
                 job.status_detail = "Đang ghép video 1080x1920 & trộn âm thanh..."
                 job.update_step("render", "running", "Khởi tạo FFmpeg...")
                 bgm_pct = job.media.bgm_volume_pct if job.media.bgm_enabled else 0
@@ -725,14 +798,24 @@ class HeadlessPipelineManager:
                     job.append_log(msg)
                     self._emit_job_changed(job_id)
 
-                final_mp4 = compose_final_video(
-                    job,
-                    out_dir,
-                    prefer_nvenc=self.settings.prefer_nvenc,
-                    on_progress=_on_render_progress,
-                    should_abort=lambda: not self._is_token_current(job_id, token),
-                    register_proc=lambda proc: self._register_proc(job_id, token, proc),
-                )
+                if timeline_script_json.is_file():
+                    final_mp4 = render_v2_timeline_step(
+                        job,
+                        out_dir,
+                        prefer_nvenc=self.settings.prefer_nvenc,
+                        on_progress=_on_render_progress,
+                        should_abort=lambda: not self._is_token_current(job_id, token),
+                        register_proc=lambda proc: self._register_proc(job_id, token, proc),
+                    )
+                else:
+                    final_mp4 = compose_final_video(
+                        job,
+                        out_dir,
+                        prefer_nvenc=self.settings.prefer_nvenc,
+                        on_progress=_on_render_progress,
+                        should_abort=lambda: not self._is_token_current(job_id, token),
+                        register_proc=lambda proc: self._register_proc(job_id, token, proc),
+                    )
                 self._check_abort(job_id, token)
 
             job.stage = JobStage.COMPLETED.value

@@ -412,16 +412,12 @@ export function StageCanvasEditor({ layout, onChange, onReset }: StageCanvasEdit
                     checked={layout.sub_enabled}
                     onChange={(e) => onChange({ ...layout, sub_enabled: e.target.checked })}
                   />
-                  <span>Hiển thị khung Video phụ (Meme / Anime)</span>
+                  <span>Phát video phụ nền Meme khi không có media</span>
                 </label>
-                <label
-                  className="gen-check-row"
-                  style={{ opacity: layout.sub_enabled ? 1 : 0.5 }}
-                >
+                <label className="gen-check-row">
                   <input
                     type="checkbox"
                     checked={layout.sub_auto_adjust}
-                    disabled={!layout.sub_enabled}
                     onChange={(e) =>
                       onChange({ ...layout, sub_auto_adjust: e.target.checked })
                     }

@@ -14,6 +14,30 @@ from .gemini_client import generate_gemini_json, has_gemini_api_key
 
 logger = logging.getLogger("threadstudio.ai")
 
+# Gemini AI normalization prompt constants (easy to customize)
+EMOTION_RULE_WITH_CUES = (
+    "Nếu câu có tiếng cười lớn (=))), haha) có thể chèn [cười], thở dài chèn [thở dài]."
+)
+EMOTION_RULE_NO_CUES = (
+    "Bỏ toàn bộ ký hiệu mặt cười (:))), =))), emoji) để máy đọc TTS tự nhiên nhất."
+)
+
+GEMINI_NORMALIZE_PROMPT_TEMPLATE = """\
+Bạn là biên tập viên video chuyên nghiệp, chuyên chuẩn bị lời thoại TTS tiếng Việt cho video đọc bình luận trên Threads.
+Bạn sẽ nhận được một danh sách các bài viết/bình luận (comment) từ Threads (có thể kèm theo ảnh đính kèm).
+
+Nhiệm vụ:
+1. Sửa và bung toàn bộ từ viết tắt, teencode sang tiếng Việt chuẩn, tự nhiên để đọc thành tiếng (ví dụ: ko->không, đc->được, nc->nước, nnay->như này, pic cờ bôn->pickleball...).
+2. Giữ nguyên giọng điệu đời thường, tự nhiên của người viết; KHÔNG tóm tắt, KHÔNG bịa thêm ý.
+3. Xử lý ảnh đính kèm (nếu đoạn có ảnh):
+   - Phân tích nội dung ảnh đính kèm của đoạn đó.
+   - Nếu ảnh chỉ là meme, không chứa thông tin hoặc ảnh biểu cảm, minh họa cảm xúc của nhân vật: KHÔNG thêm bất kỳ nội dung nào từ ảnh.
+   - Nếu ảnh chứa thông tin quan trọng liên quan đến nội dung văn bản (như đoạn chat, tin nhắn, chữ, số liệu, thông báo...): hãy bổ sung trực tiếp phần nội dung quan trọng đó vào lời thoại sao cho mạch lạc.
+   - TUYỆT ĐỐI KHÔNG dùng các cụm từ dẫn giải như "nội dung của ảnh là...", "trong ảnh có...", "ảnh chụp cho thấy..."; chỉ viết thẳng nội dung đó vào lời thoại.
+4. {emotion_rule}
+
+Trả về DUY NHẤT một JSON object dạng {{"<seg_id>": "<lời đọc chuẩn>"}}."""
+
 # High-frequency Vietnamese Threads/TikTok slang & abbreviations
 _VI_TEENCODE_MAP: dict[str, str] = {
     "ko": "không",
@@ -227,21 +251,8 @@ def _call_gemini_batch(
     include_emotion_cues: bool,
     settings: AppSettings | None = None,
 ) -> dict[str, str]:
-    emotion_rule = (
-        "Nếu câu có tiếng cười lớn (=))), haha) có thể chèn [cười], thở dài chèn [thở dài]."
-        if include_emotion_cues
-        else "Bỏ toàn bộ ký hiệu mặt cười (:))), =))), emoji) để máy đọc TTS tự nhiên nhất."
-    )
-    prompt = (
-        "Bạn là biên tập viên lời đọc TTS tiếng Việt chuyên nghiệp cho video đọc bình luận Threads.\n"
-        "Nhiệm vụ:\n"
-        "1. Bung toàn bộ từ viết tắt, teencode, tiếng lóng sang tiếng Việt chuẩn tự nhiên để đọc thành tiếng "
-        "(ví dụ: ko->không, đc->được, nc->nước, nnay->như này, pic cờ bôn->pickleball...).\n"
-        "2. Giữ nguyên giọng điệu đời thường của người viết, KHÔNG tóm tắt, KHÔNG bịa thêm ý.\n"
-        "3. Nếu đoạn có đính kèm ảnh chụp màn hình đoạn chat/meme mà chữ bài viết ngắn, hãy nối thêm phần đọc ngắn gọn nội dung chữ quan trọng trong ảnh.\n"
-        f"4. {emotion_rule}\n"
-        "Trả về DUY NHẤT một JSON object dạng {\"<seg_id>\": \"<lời đọc chuẩn>\"}."
-    )
+    emotion_rule = EMOTION_RULE_WITH_CUES if include_emotion_cues else EMOTION_RULE_NO_CUES
+    prompt = GEMINI_NORMALIZE_PROMPT_TEMPLATE.format(emotion_rule=emotion_rule)
 
     items_payload = [{"seg_id": s.seg_id, "raw_text": s.raw_text} for s in segments]
     parts: list[dict] = [{"text": prompt + "\n\nDữ liệu:\n" + json.dumps(items_payload, ensure_ascii=False)}]

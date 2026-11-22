@@ -30,6 +30,7 @@ from ..core.models import (
 )
 from .headless_pipeline import ACTIVE_STAGES, HeadlessPipelineManager
 from .upload_store import UploadStore
+from .v2.pipeline_bridge import ensure_web_v2_script_step
 
 _INTERNAL_DIAGNOSTIC_JSONS = {
     "content.json",
@@ -39,6 +40,8 @@ _INTERNAL_DIAGNOSTIC_JSONS = {
     "selected-media.json",
     "v2-layout.json",
     "timeline.json",
+    "thread_tree.json",
+    "timeline_script.json",
     "ai-metadata.json",
 }
 
@@ -293,6 +296,7 @@ class GenerationManager:
                 media=copy.deepcopy(base_media),
             )
             job.init_pipeline_steps()
+            ensure_web_v2_script_step(job)
             job.append_log(f"Đã thêm vào hàng đợi tạo video: {cleaned}")
             jobs.append(job)
 
