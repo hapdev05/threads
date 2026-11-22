@@ -85,3 +85,21 @@ class SettingsStore:
         if existing:
             self.backup()
         updated.save(self.path)
+
+    @property
+    def profiles_dir(self) -> Path:
+        return self.path.parent / (self.path.name + ".profiles")
+
+    def _profile(self, name: str) -> Path:
+        if not (1 <= len(name) <= 60 and all(c.isalnum() or c in "-_" for c in name)):
+            raise ValueError("Use 1-60 letters, numbers, dashes or underscores")
+        return self.profiles_dir / f"profile-{name}.json"
+
+    def save_profile(self, name: str) -> None:
+        self.export(self._profile(name))
+
+    def load_profile(self, name: str) -> None:
+        self.import_file(self._profile(name))
+
+    def list_profiles(self) -> list[str]:
+        return sorted(p.stem[8:] for p in self.profiles_dir.glob("profile-*.json") if p.is_file())
