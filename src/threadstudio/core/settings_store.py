@@ -103,3 +103,20 @@ class SettingsStore:
 
     def list_profiles(self) -> list[str]:
         return sorted(p.stem[8:] for p in self.profiles_dir.glob("profile-*.json") if p.is_file())
+
+    def check_paths(self) -> list[str]:
+        """Return field names only. Do not create directories during a check."""
+        settings = self.read()
+        errors = []
+        for key in ("bg_video_dir", "sub_video_dir", "bgm_dir", "sfx_dir"):
+            if not Path(getattr(settings.media, key)).is_dir():
+                errors.append("media." + key)
+        for key in ("capcut_device_json", "vieneu_clone_ref_audio"):
+            path = getattr(settings, key)
+            if path and not Path(path).is_file():
+                errors.append(key)
+        if settings.output_root:
+            output = Path(settings.output_root)
+            if output.exists() and not output.is_dir():
+                errors.append("output_root")
+        return errors
