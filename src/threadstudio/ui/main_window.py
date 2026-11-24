@@ -1230,15 +1230,14 @@ class ThreadsStudioWindow(FluentWindow):
     def _move_current_segment(self, delta: int) -> None:
         job = self.pipeline.jobs.get(self._current_inspect_job_id or "")
         row = self._current_seg_idx
-        if not job or (row <= 0 and delta < 0):
-            return
-        if row == 0:
-            Toast.show("Bài viết chính luôn nằm ở đầu video.", parent=self, variant="info")
+        if not job or not (0 <= row < len(job.segments)):
             return
         target = row + delta
-        if target < 1 or target >= len(job.segments):
+        if target < 0 or target >= len(job.segments):
             return
         job.segments[row], job.segments[target] = job.segments[target], job.segments[row]
+        for idx, seg in enumerate(job.segments):
+            seg.is_root_post = idx == 0
         self._populate_inspector_segments(job, select_idx=target)
 
     def _step_segment_selection(self, delta: int) -> None:

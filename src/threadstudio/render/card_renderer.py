@@ -62,7 +62,7 @@ def render_threads_card_qimage(seg: SegmentItem, layout: LayoutConfig, *, base_w
     attached_draw_h = 0
     attached_draw_w = 0
     if seg.image_locals:
-        p = Path(seg.image_locals[0])
+        p = Path(seg.image_locals[0]).resolve()
         if p.exists():
             loaded = QImage(str(p))
             if not loaded.isNull() and loaded.width() > 0:

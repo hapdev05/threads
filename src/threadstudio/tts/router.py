@@ -5,11 +5,15 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import random
+import re
 import subprocess
 import urllib.request
 import wave
+
+logger = logging.getLogger(__name__)
 
 from ..core.ffmpeg_utils import get_ffmpeg_cmd
 from ..core.models import SegmentItem, VoiceAssignMode
@@ -134,6 +138,12 @@ class TTSRouter:
             provider, raw_voice = "edge", "vi-VN-HoaiMyNeural"
 
         clean_text = text.strip() or "..."
+        # Pre-clean emojis & symbols to avoid ByteDance SAMI TTSInvalidText
+        from ..ai.text_normalizer import normalize_teencode_offline
+        clean_text = normalize_teencode_offline(clean_text)
+        if not re.search(r"[a-zA-Z0-9à-ỹÀ-ỸđĐ]", clean_text):
+            clean_text = "thú vị thật."
+
         used_native_speed = False
 
         try:
@@ -144,15 +154,41 @@ class TTSRouter:
             else:
                 self._synth_edge(clean_text, raw_voice, raw_tmp, speed=speed)
                 used_native_speed = True
-        except Exception:
-            # Resilient fallback to verified live CapCut streaming voices so clock-skew or offline models never fail a batch
-            fallback_cc = (
-                "BV075_streaming"
-                if any(k in raw_voice for k in ("Nam", "Đăng", "Minh", "Adam", "male"))
-                else "BV421_vivn_streaming"
+        except Exception as primary_err:
+            logger.warning(
+                "TTS chính (%s) thất bại: %s. Kích hoạt fallback tự động...",
+                voice_full_id,
+                primary_err,
             )
-            self._synth_capcut(clean_text, fallback_cc, raw_tmp)
-            used_native_speed = False
+            # Tier 1 fallback: Edge-TTS neural (rock-solid, free, no ByteDance filter rejects)
+            try:
+                edge_voice = (
+                    "vi-VN-NamMinhNeural"
+                    if any(k in raw_voice for k in ("Nam", "Đăng", "Minh", "Adam", "male"))
+                    else "vi-VN-HoaiMyNeural"
+                )
+                self._synth_edge(clean_text, edge_voice, raw_tmp, speed=speed)
+                used_native_speed = True
+            except Exception as edge_err:
+                logger.warning("Edge-TTS fallback thất bại: %s. Thử CapCut fallback...", edge_err)
+                # Tier 2 fallback: CapCut standard streaming voice with stripped alphanumeric text
+                try:
+                    fallback_cc = (
+                        "BV075_streaming"
+                        if any(k in raw_voice for k in ("Nam", "Đăng", "Minh", "Adam", "male"))
+                        else "BV421_vivn_streaming"
+                    )
+                    ascii_clean = re.sub(r"[^\w\s,.!?-]", " ", clean_text).strip() or "thú vị thật."
+                    self._synth_capcut(ascii_clean, fallback_cc, raw_tmp)
+                    used_native_speed = False
+                except Exception as final_err:
+                    logger.error(
+                        "Mọi TTS đều thất bại với text %r: %s. Tạo file âm thanh tĩnh để video không bị sập.",
+                        clean_text[:40],
+                        final_err,
+                    )
+                    _generate_silent_wav(out_wav, duration_sec=1.0)
+                    return 1.0
 
         effective_speed = 1.0 if used_native_speed else speed
         _normalize_to_wav(raw_tmp, out_wav, speed=effective_speed)
@@ -292,3 +328,16 @@ def wav_duration_sec(wav_path: Path) -> float:
         frames = wf.getnframes()
         rate = wf.getframerate()
         return frames / float(rate) if rate else 0.0
+
+
+def _generate_silent_wav(out_wav: Path, duration_sec: float = 0.8) -> None:
+    """Generate a clean 44.1kHz 16-bit stereo silent WAV file so video export never fails."""
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    sample_rate = 44100
+    num_frames = int(sample_rate * max(0.4, float(duration_sec)))
+    silence_data = b"\x00\x00\x00\x00" * num_frames
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(silence_data)

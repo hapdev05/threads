@@ -10,6 +10,59 @@ import urllib.request
 from ..core.models import SegmentItem
 
 # High-frequency Vietnamese Threads/TikTok slang & abbreviations
+_EMOJI_VI_MAP: dict[str, str] = {
+    "😴": "buồn ngủ quá",
+    "💤": "khò khò",
+    "😂": "buồn cười quá",
+    "🤣": "cười ngất",
+    "😭": "khóc một dòng sông",
+    "🥰": "thích quá",
+    "😍": "mê mẩn luôn",
+    "😡": "tức ghê",
+    "🤬": "bực mình ghê",
+    "👍": "quá đỉnh",
+    "👎": "chê nha",
+    "❤️": "thả tim",
+    "💖": "thả tim",
+    "🙏": "cảm ơn ạ",
+    "🤔": "nghĩ lại thì",
+    "😱": "bất ngờ chưa",
+    "😇": "thiên thần",
+    "🤭": "cười trừ",
+    "💀": "cạn lời",
+    "🤡": "hề hước thật",
+    "🔥": "cháy quá",
+    "👀": "hóng hớt",
+    "✌️": "chào cả nhà",
+    "✨": "lung linh",
+    "💯": "chuẩn luôn",
+    "👌": "ok luôn",
+    "🤦": "bó tay luôn",
+    "🙄": "chán chả buồn nói",
+    "🤤": "thèm quá",
+    "🤫": "suỵt",
+    "😎": "ngầu đét",
+    "🥺": "năn nỉ đó",
+    "🥳": "quẩy lên nào",
+    "🙂": "tươi cười",
+    "😀": "vui vẻ",
+    "😁": "cười tươi",
+    "😆": "cười toe toét",
+    "😅": "cười trừ",
+    "😉": "nháy mắt",
+    "😊": "mỉm cười",
+    "😮": "ngạc nhiên chưa",
+    "😲": "ngạc nhiên ghê",
+    "🤐": "kín miệng",
+    "🤢": "ghê quá",
+    "🤮": "kinh thật",
+    "💔": "tan nát cõi lòng",
+    "👏": "vỗ tay",
+    "💪": "cố lên",
+    "🤝": "đồng ý luôn",
+    "🎉": "chúc mừng",
+}
+
 _VI_TEENCODE_MAP: dict[str, str] = {
     "ko": "không",
     "k": "không",
@@ -95,14 +148,19 @@ _MULTISPACE_RE = re.compile(r"\s+")
 
 
 def normalize_teencode_offline(text: str, *, allow_emotion_tags: bool = False) -> str:
-    """Deterministic Vietnamese teencode expansion (~90% coverage without API keys)."""
+    """Deterministic Vietnamese teencode expansion + emoji voice translation (~90% coverage)."""
     if not text:
-        return ""
+        return "thú vị thật."
     cleaned = _URL_RE.sub("", text)
     if allow_emotion_tags and re.search(r"=?\){3,}|haha|hihi|kaka", cleaned, re.IGNORECASE):
         cleaned = _EMOTICON_RE.sub(" [cười] ", cleaned)
     else:
         cleaned = _EMOTICON_RE.sub(" ", cleaned)
+
+    # Translate emojis into spoken words so TTS engines never choke on pure-icon text
+    for emo, vi_word in _EMOJI_VI_MAP.items():
+        if emo in cleaned:
+            cleaned = cleaned.replace(emo, f" {vi_word} ")
 
     # Collapse elongated endings like "điiiii" -> "đi"
     cleaned = _REPEAT_CHAR_RE.sub(r"\1", cleaned)
@@ -121,6 +179,13 @@ def normalize_teencode_offline(text: str, *, allow_emotion_tags: bool = False) -
     cleaned = re.sub(r"\b[a-zA-Z0-9à-ỹÀ-ỸđĐ]+\b", _replace_word, cleaned)
     cleaned = re.sub(r"[^\w\s,.!?;:'\"“”\-()\[\]à-ỹÀ-ỸđĐ]", " ", cleaned)
     cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip()
+
+    # Deduplicate consecutive identical words caused by repeated emojis (e.g. "buồn cười quá buồn cười quá" -> "buồn cười quá")
+    cleaned = re.sub(r"\b(\w+(?:\s+\w+){0,3})\s+\1\b", r"\1", cleaned)
+
+    if not re.search(r"[a-zA-Z0-9à-ỹÀ-ỸđĐ]", cleaned):
+        return "thú vị thật."
+
     if cleaned and cleaned[-1] not in ".!?":
         cleaned += "."
     return cleaned
