@@ -85,3 +85,38 @@ class SettingsStore:
         if existing:
             self.backup()
         updated.save(self.path)
+
+    @property
+    def profiles_dir(self) -> Path:
+        return self.path.parent / (self.path.name + ".profiles")
+
+    def _profile(self, name: str) -> Path:
+        if not (1 <= len(name) <= 60 and all(c.isalnum() or c in "-_" for c in name)):
+            raise ValueError("Use 1-60 letters, numbers, dashes or underscores")
+        return self.profiles_dir / f"profile-{name}.json"
+
+    def save_profile(self, name: str) -> None:
+        self.export(self._profile(name))
+
+    def load_profile(self, name: str) -> None:
+        self.import_file(self._profile(name))
+
+    def list_profiles(self) -> list[str]:
+        return sorted(p.stem[8:] for p in self.profiles_dir.glob("profile-*.json") if p.is_file())
+
+    def check_paths(self) -> list[str]:
+        """Return field names only. Do not create directories during a check."""
+        settings = self.read()
+        errors = []
+        for key in ("bg_video_dir", "sub_video_dir", "bgm_dir", "sfx_dir"):
+            if not Path(getattr(settings.media, key)).is_dir():
+                errors.append("media." + key)
+        for key in ("capcut_device_json", "vieneu_clone_ref_audio"):
+            path = getattr(settings, key)
+            if path and not Path(path).is_file():
+                errors.append(key)
+        if settings.output_root:
+            output = Path(settings.output_root)
+            if output.exists() and not output.is_dir():
+                errors.append("output_root")
+        return errors
