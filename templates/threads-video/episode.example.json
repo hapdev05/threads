@@ -1,0 +1,175 @@
+{
+  "project_dir": "threads-example-episode",
+  "title": "Threads Story — @ngxqnhuw_261 (oke mẹ)",
+  "channel_tag": "@threads.story.vn",
+  "author_handle": "ngxqnhuw_261",
+  "tts_speed": 1.15,
+  "voice_seed": 261,
+  "bg_video": "assets/bg-video/Background Minecraft_Part1.mp4",
+  "bgm": "assets/bg-music/bgm_upbeat_funny_01.mp3",
+  "bgm_volume": 0.15,
+  "avatars": {
+    "ngxqnhuw_261": "threads-ngxqnhuw/assets/avatars/ngxqnhuw_261.jpg",
+    "hotdeadfish": "threads-ngxqnhuw/assets/avatars/hotdeadfish.jpg",
+    "tranthanhqyn": "threads-ngxqnhuw/assets/avatars/tranthanhqyn.jpg",
+    "casieuuchua_": "threads-ngxqnhuw/assets/avatars/casieuuchua_.jpg"
+  },
+  "scenes": [
+    {
+      "id": "scene-post",
+      "type": "post",
+      "entry_sfx": "assets/meme-sfx/card_pop.wav",
+      "post": {
+        "handle": "ngxqnhuw_261",
+        "stats": { "likes": "32.8K", "replies": "485", "reposts": "4.3K", "shares": "6.2K" },
+        "segments": [
+          { "display": "oke mẹ", "spoken": "Oke mẹ!", "pause_after": 0.2 }
+        ],
+        "media": [
+          {
+            "src": "threads-ngxqnhuw/assets/media/root_0.jpg",
+            "mode": "full_image",
+            "backdrop": "#dce3ec",
+            "hold_sec": 1.4
+          },
+          {
+            "src": "threads-ngxqnhuw/assets/media/root_1_chat.jpg",
+            "mode": "chat_reveal",
+            "backdrop": "#dce3ec",
+            "blocks": [
+              { "speaker": "ngxqnhuw_261", "spoken": "Con nên chọn cái nào mẹ?", "bottom_clip_pct": 81.0 },
+              { "speaker": "mom_zalo", "spoken": "Mẹ không hiểu ba cái hình này có ý nghĩa gì.", "bottom_clip_pct": 33.5 },
+              { "speaker": "mom_zalo", "spoken": "Nhưng cái mẹ thả tim mẹ thấy nó rất chỉnh chu, lịch sự, thần thái, rất ô kê.", "bottom_clip_pct": 24.5 },
+              {
+                "speaker": "mom_zalo",
+                "voice_override": "capcut:BV075_streaming_vibrato_dsp",
+                "spoken": "Cái hình đầu nhìn thấy khổ sở.",
+                "bottom_clip_pct": 18.0,
+                "bbox": [4, 72, 74, 26],
+                "zoom": { "duration": 0.35, "max_scale": 1.6 }
+              },
+              {
+                "speaker": "mom_zalo",
+                "voice_override": "capcut:BV075_streaming_vibrato_dsp",
+                "spoken": "Hình hai nhìn thấy vẻ ham chơi.",
+                "bottom_clip_pct": 11.5
+              },
+              {
+                "speaker": "mom_zalo",
+                "voice_override": "capcut:BV075_streaming_vibrato_dsp",
+                "spoken": "Hình ba hoàn hảo. Ánh mắt có khí phách!",
+                "bottom_clip_pct": 0.0,
+                "pause_after": 0.25,
+                "memes": [
+                  {
+                    "src": "assets/meme-video/meme_anime_reaction.mp4",
+                    "after_vo": true,
+                    "placement": "overlay",
+                    "duration": 2.3,
+                    "sfx": "assets/meme-sfx/meme_vine_boom.mp3",
+                    "caption": "ÁNH MẮT CÓ KHÍ PHÁCH!"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "src": "threads-ngxqnhuw/assets/media/root_2_profile.jpg",
+            "mode": "full_image",
+            "backdrop": "#dce3ec",
+            "bbox": [30, 18, 40, 32],
+            "zoom": { "delay": 0.45, "duration": 0.48, "max_scale": 1.9 },
+            "hold_sec": 2.9,
+            "memes": [
+              {
+                "src": "assets/meme-video/meme_happy_cat.mp4",
+                "offset": 0.85,
+                "placement": "overlay",
+                "duration": 2.2,
+                "sfx": "assets/meme-sfx/meme_rizz.mp3",
+                "caption": "ĐỔI AVATAR NGAY LẬP TỨC!"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "scene-cmt2",
+      "type": "comment",
+      "entry_sfx": "assets/meme-sfx/card_pop.wav",
+      "comment": {
+        "handle": "tranthanhqyn",
+        "author_liked": true,
+        "stats": { "likes": "3.8K", "replies": "3", "reposts": "50", "shares": "147" },
+        "segments": [
+          {
+            "display": "Chúc hai mẹ con Mẹ tròn con chikawa",
+            "spoken": "Chúc hai mẹ con mẹ tròn con Chi ka wa!",
+            "memes": [
+              {
+                "src": "assets/meme-video/meme_huh_cat.mp4",
+                "after_vo": true,
+                "placement": "overlay",
+                "duration": 2.2,
+                "sfx": "assets/meme-sfx/meme_bruh.mp3"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "scene-cmt4",
+      "type": "thread",
+      "entry_sfx": "assets/meme-sfx/sfx_whoosh_01.mp3",
+      "parent": {
+        "handle": "casieuuchua_",
+        "author_liked": true,
+        "stats": { "likes": "2.8K", "replies": "4", "reposts": "55", "shares": "102" },
+        "segments": [
+          { "display": "Tui mới kiếm đc cái này nhìn cũng rất khí phách🤣", "spoken": "Tui mới kiếm được cái này nhìn cũng rất khí phách!" }
+        ],
+        "media": [
+          { "src": "threads-ngxqnhuw/assets/media/cmt05_usagi.jpg", "mode": "full_image", "hold_sec": 0.25 }
+        ]
+      },
+      "child": {
+        "handle": "ngxqnhuw_261",
+        "is_author": true,
+        "stats": { "likes": "1.4K", "replies": "2", "reposts": "6", "shares": "20" },
+        "segments": [
+          { "display": "oke", "spoken": "Oke!" }
+        ],
+        "media": [
+          {
+            "src": "threads-ngxqnhuw/assets/media/cmt05_r01_chat.jpg",
+            "mode": "chat_reveal",
+            "backdrop": "#dce3ec",
+            "blocks": [
+              { "speaker": "ngxqnhuw_261", "spoken": "Mẹ thấy con này như nào?", "bottom_clip_pct": 39.5 },
+              {
+                "speaker": "mom_zalo",
+                "voice_override": "capcut:BV075_streaming_vibrato_dsp",
+                "spoken": "Ô kê. Giám đốc!",
+                "bottom_clip_pct": 0.0,
+                "bbox": [4, 72, 58, 24],
+                "zoom": { "duration": 0.38, "max_scale": 1.8 },
+                "memes": [
+                  {
+                    "src": "assets/meme-video/meme_shocked_guy.mp4",
+                    "after_vo": true,
+                    "placement": "overlay",
+                    "duration": 2.4,
+                    "sfx": "assets/meme-sfx/meme_vine_boom.mp3",
+                    "caption": "CHUẨN GIÁM ĐỐC!"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
