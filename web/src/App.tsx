@@ -4,6 +4,7 @@ import {
   Clapperboard,
   Film,
   Moon,
+  Scissors,
   Send,
   Settings,
   Sun,
@@ -30,6 +31,7 @@ import {
   updateGeneratedVideoThumbnail,
 } from "./api/client";
 import { AccountsPage } from "./components/AccountsPage";
+import { AudioTrimmerPage } from "./components/AudioTrimmerPage";
 import { ChannelSelector } from "./components/ChannelSelector";
 import { canonicalHashtagKey } from "./components/HashtagInput";
 import { JobQueuePanel } from "./components/JobQueuePanel";
@@ -66,9 +68,9 @@ function loadPresets(): MetadataPreset[] {
 }
 
 export function App() {
-  const [activePage, setActivePage] = useState<"generate" | "publish" | "accounts" | "settings">(
-    "generate"
-  );
+  const [activePage, setActivePage] = useState<
+    "generate" | "publish" | "audio-trimmer" | "accounts" | "settings"
+  >("generate");
   const [studioSettings, setStudioSettings] = useState<StudioSettingsDTO | null>(null);
   const [settingsSavedEpoch, setSettingsSavedEpoch] = useState(0);
   const [theme, setTheme] = useState<"dark" | "light">(
@@ -587,7 +589,10 @@ export function App() {
         .map((ch) => ch.platform_label || ch.platform)
     )
   );
-  const isFullWidthPage = activePage === "accounts" || activePage === "settings";
+  const isFullWidthPage =
+    activePage === "accounts" ||
+    activePage === "settings" ||
+    activePage === "audio-trimmer";
 
   return (
     <div className="app-shell">
@@ -619,6 +624,14 @@ export function App() {
           >
             <Send size={15} />
             Đăng Video Đa Kênh
+          </button>
+          <button
+            type="button"
+            className={`nav-tab ${activePage === "audio-trimmer" ? "active" : ""}`}
+            onClick={() => setActivePage("audio-trimmer")}
+          >
+            <Scissors size={15} />
+            Cắt Audio Hàng Loạt
           </button>
           <button
             type="button"
@@ -690,6 +703,8 @@ export function App() {
               void loadOutputs();
             }}
           />
+        ) : activePage === "audio-trimmer" ? (
+          <AudioTrimmerPage />
         ) : activePage === "generate" ? (
           <ThreadsGeneratorPage
             generatedVideos={generatedVideos}

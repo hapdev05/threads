@@ -74,6 +74,14 @@ def _normalize_author_key(seg: SegmentItem) -> str:
     return cleaned
 
 
+def _describe_capcut_voice(voice_type: str, display_name: str) -> str:
+    """Build a concise Vietnamese description for a CapCut voice option."""
+    gender = "Giọng nam" if _is_male_voice_hint(voice_type) or _is_male_voice_hint(display_name) else "Giọng nữ"
+    if "felipe" in voice_type.lower():
+        return f"{gender} tiếng Việt (CapCut TTS), âm sắc lơ lớ / phong cách ngoại quốc, hợp nội dung giải trí."
+    return f"{gender} tiếng Việt (CapCut TTS), tự nhiên, phù hợp đọc nội dung ngắn và video mạng xã hội."
+
+
 @lru_cache(maxsize=1)
 def _cached_capcut_voices() -> tuple[VoiceOption, ...]:
     items: list[VoiceOption] = []
@@ -94,6 +102,7 @@ def _cached_capcut_voices() -> tuple[VoiceOption, ...]:
                     raw_voice=v.voice_type,
                     display_name=f"{disp_name} ({v.voice_type})",
                     badge="CapCut",
+                    description=_describe_capcut_voice(v.voice_type, disp_name),
                 )
             )
     except Exception:
@@ -108,20 +117,78 @@ class VoiceOption:
     raw_voice: str
     display_name: str
     badge: str
+    description: str = ""
 
 
 _EDGE_VOICES: list[VoiceOption] = [
-    VoiceOption("edge:vi-VN-HoaiMyNeural", "edge", "vi-VN-HoaiMyNeural", "Hoài My — Nữ Miền Nam (Edge Free)", "Edge"),
-    VoiceOption("edge:vi-VN-NamMinhNeural", "edge", "vi-VN-NamMinhNeural", "Nam Minh — Nam Miền Bắc (Edge Free)", "Edge"),
+    VoiceOption(
+        "edge:vi-VN-HoaiMyNeural",
+        "edge",
+        "vi-VN-HoaiMyNeural",
+        "Hoài My — Nữ Miền Nam (Edge Free)",
+        "Edge",
+        "Giọng nữ miền Nam miễn phí từ Microsoft Edge Neural, phát âm rõ ràng, ổn định, hỗ trợ chỉnh tốc độ trực tiếp.",
+    ),
+    VoiceOption(
+        "edge:vi-VN-NamMinhNeural",
+        "edge",
+        "vi-VN-NamMinhNeural",
+        "Nam Minh — Nam Miền Bắc (Edge Free)",
+        "Edge",
+        "Giọng nam miền Bắc miễn phí từ Microsoft Edge Neural, trầm ấm, mạch lạc, phù hợp tin tức và thuyết minh.",
+    ),
 ]
 
 _VIENEU_PRESETS: list[VoiceOption] = [
-    VoiceOption("vieneu:Ngọc Huyền", "vieneu", "Ngọc Huyền", "Ngọc Huyền — Nữ Kể Chuyện (VieNeu)", "VieNeu"),
-    VoiceOption("vieneu:Hải Đăng", "vieneu", "Hải Đăng", "Hải Đăng — Nam Trầm Ấm (VieNeu)", "VieNeu"),
-    VoiceOption("vieneu:Thiện Minh", "vieneu", "Thiện Minh", "Thiện Minh — Nam Trẻ Trung (VieNeu)", "VieNeu"),
-    VoiceOption("vieneu:Adam bựa", "vieneu", "Adam bựa", "Adam Bựa — Đọc Comment Hài (VieNeu)", "VieNeu"),
-    VoiceOption("vieneu:__clone__", "vieneu", "__clone__", "Giọng Nhân Bản Riêng (3–8s Clone)", "VieNeu Clone"),
+    VoiceOption(
+        "vieneu:Ngọc Huyền",
+        "vieneu",
+        "Ngọc Huyền",
+        "Ngọc Huyền — Nữ Kể Chuyện (VieNeu)",
+        "VieNeu",
+        "Giọng nữ kể chuyện truyền cảm (VieNeu TTS), phù hợp đọc tâm sự, truyện ngắn và bình luận dài.",
+    ),
+    VoiceOption(
+        "vieneu:Hải Đăng",
+        "vieneu",
+        "Hải Đăng",
+        "Hải Đăng — Nam Trầm Ấm (VieNeu)",
+        "VieNeu",
+        "Giọng nam trầm ấm (VieNeu TTS), nhịp điệu điềm tĩnh, phù hợp phân tích và chia sẻ.",
+    ),
+    VoiceOption(
+        "vieneu:Thiện Minh",
+        "vieneu",
+        "Thiện Minh",
+        "Thiện Minh — Nam Trẻ Trung (VieNeu)",
+        "VieNeu",
+        "Giọng nam trẻ trung, năng động (VieNeu TTS), hợp nội dung review và bình luận mạng xã hội.",
+    ),
+    VoiceOption(
+        "vieneu:Adam bựa",
+        "vieneu",
+        "Adam bựa",
+        "Adam Bựa — Đọc Comment Hài (VieNeu)",
+        "VieNeu",
+        "Giọng nam biểu cảm hài hước (VieNeu TTS), tối ưu cho bình luận dí dỏm và nội dung giải trí.",
+    ),
+    VoiceOption(
+        "vieneu:__clone__",
+        "vieneu",
+        "__clone__",
+        "Giọng Nhân Bản Riêng (3–8s Clone)",
+        "VieNeu Clone",
+        "Nhân bản giọng nói tùy chỉnh từ file mẫu 3–8 giây qua VieNeu TTS (yêu cầu cấu hình file mẫu).",
+    ),
 ]
+
+
+@dataclass(frozen=True)
+class _ProviderSpec:
+    """Internal strategy descriptor for a registered TTS provider."""
+
+    synth_fn: Callable[[str, str, Path, float, Callable[[], bool] | None], None]
+    uses_native_speed: bool = False
 
 
 class TTSRouter:
@@ -140,6 +207,47 @@ class TTSRouter:
         self.vieneu_clone_ref_audio = vieneu_clone_ref_audio.strip()
         self.vieneu_clone_ref_text = vieneu_clone_ref_text.strip()
         self._vieneu_sdk = None
+        self._providers: dict[str, _ProviderSpec] = {}
+        self._register_default_providers()
+
+    def _register_default_providers(self) -> None:
+        self.register_provider(
+            "capcut",
+            lambda text, voice, dest, _speed, should_abort: self._synth_capcut(
+                text, voice, dest, should_abort=should_abort
+            ),
+            uses_native_speed=False,
+        )
+        self.register_provider(
+            "edge",
+            lambda text, voice, dest, speed, _should_abort: self._synth_edge(
+                text, voice, dest, speed=speed
+            ),
+            uses_native_speed=True,
+        )
+        self.register_provider(
+            "vieneu",
+            lambda text, voice, dest, _speed, _should_abort: self._synth_vieneu(
+                text, voice, dest
+            ),
+            uses_native_speed=False,
+        )
+
+    def register_provider(
+        self,
+        provider_id: str,
+        synth_fn: Callable[[str, str, Path, float, Callable[[], bool] | None], None],
+        *,
+        uses_native_speed: bool = False,
+    ) -> None:
+        """Register or override a TTS provider strategy (Open/Closed extensibility)."""
+        clean_id = (provider_id or "").strip().lower()
+        if not clean_id:
+            raise ValueError("provider_id không được để trống.")
+        self._providers[clean_id] = _ProviderSpec(
+            synth_fn=synth_fn,
+            uses_native_speed=uses_native_speed,
+        )
 
     @staticmethod
     def available_voices() -> list[VoiceOption]:
@@ -224,33 +332,30 @@ class TTSRouter:
         fallback_edge_voice = "vi-VN-NamMinhNeural" if is_male else "vi-VN-HoaiMyNeural"
         fallback_cc_voice = "BV075_streaming" if is_male else "BV421_vivn_streaming"
 
+        primary_spec = self._providers.get(provider.lower()) or self._providers["edge"]
+        fallback_provider = "edge" if provider.lower() == "capcut" else "capcut"
+        fallback_voice = fallback_edge_voice if fallback_provider == "edge" else fallback_cc_voice
+        fallback_spec = self._providers[fallback_provider]
+
         try:
-            if provider == "capcut":
-                self._synth_capcut(clean_text, raw_voice, raw_tmp, should_abort=should_abort)
-            elif provider == "vieneu":
-                self._synth_vieneu(clean_text, raw_voice, raw_tmp)
-            else:
-                self._synth_edge(clean_text, raw_voice, raw_tmp, speed=speed)
-                used_native_speed = True
+            primary_spec.synth_fn(clean_text, raw_voice, raw_tmp, speed, should_abort)
+            used_native_speed = primary_spec.uses_native_speed
         except TTSAbortedError:
             raise
         except Exception as primary_exc:
             if should_abort and should_abort():
                 raise TTSAbortedError("Đã dừng tạo giọng đọc.") from primary_exc
             try:
-                if provider == "capcut":
+                if provider.lower() == "capcut":
                     # Cross-provider fallback to Edge-TTS so CapCut QPS quota locks never fail a job!
                     logger.warning(
                         "CapCut TTS (%s) lỗi (%s) — chuyển đoạn này sang giọng dự phòng Edge (%s).",
                         raw_voice,
                         format_tts_error(primary_exc),
-                        fallback_edge_voice,
+                        fallback_voice,
                     )
-                    self._synth_edge(clean_text, fallback_edge_voice, raw_tmp, speed=speed)
-                    used_native_speed = True
-                else:
-                    self._synth_capcut(clean_text, fallback_cc_voice, raw_tmp, should_abort=should_abort)
-                    used_native_speed = False
+                fallback_spec.synth_fn(clean_text, fallback_voice, raw_tmp, speed, should_abort)
+                used_native_speed = fallback_spec.uses_native_speed
             except TTSAbortedError:
                 raise
             except Exception as secondary_exc:

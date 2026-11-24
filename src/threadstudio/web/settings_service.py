@@ -334,6 +334,7 @@ class SettingsService:
                     "raw_voice": v.raw_voice,
                     "display_name": v.display_name,
                     "badge": v.badge,
+                    "description": v.description,
                 }
                 for v in voices
             ],

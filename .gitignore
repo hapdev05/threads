@@ -6,6 +6,7 @@ build/
 dist/
 output/
 user_data/
+storage/
 .video-review/
 snaptik.vn_*.mp4
 

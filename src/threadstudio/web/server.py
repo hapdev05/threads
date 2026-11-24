@@ -25,7 +25,10 @@ from ..services.camoufox_provider import CamoufoxProvider
 from ..services.channel_store import PLATFORM_LABELS, ChannelStore, SocialChannel, now_iso
 from ..services.donut_client import DonutPlanRequiredError
 from ..services.donut_provider import DonutProvider
+from ..services.threads_service import ThreadsService
+from ..services.tts_service import TTSService
 from .account_manager import AccountManager
+from .api_v1 import api_v1_error_middleware, register_api_v1_routes
 from .generation_manager import GenerationManager
 from .job_manager import JobManager
 from .settings_service import SettingsService
@@ -355,7 +358,7 @@ async def _cors_middleware(request: web.Request, handler):
     origin = request.headers.get("Origin", "")
     if origin.startswith(("http://127.0.0.1:", "http://localhost:")):
         resp.headers["Access-Control-Allow-Origin"] = origin
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return resp
 
@@ -369,6 +372,8 @@ def create_app(
     job_manager: JobManager | None = None,
     generation_manager: GenerationManager | None = None,
     account_manager: AccountManager | None = None,
+    threads_service: ThreadsService | None = None,
+    tts_service: TTSService | None = None,
     dist_dir: Path | None = None,
     register_default_providers: bool = True,
 ) -> web.Application:
@@ -387,9 +392,15 @@ def create_app(
     if getattr(gen_mgr, "_upload_store", None) is None:
         gen_mgr._upload_store = uploads
 
+    threads_svc = threads_service or ThreadsService(
+        max_concurrent_scrapes=cfg.max_scrape_workers,
+    )
+    tts_svc = tts_service or TTSService(cfg)
+
     def _on_studio_settings_updated(updated_cfg: AppSettings) -> None:
         uploads.output_dir = updated_cfg.resolved_output_root().resolve()
         gen_mgr.refresh_runtime_settings()
+        tts_svc.refresh_settings()
         jobs.emit_event("generated_videos_updated", {"videos": gen_mgr.list_generated_videos()})
 
     studio_settings = SettingsService(
@@ -476,7 +487,7 @@ def create_app(
 
     app = web.Application(
         client_max_size=1024 * 1024 * 1024,  # 1 GB max upload
-        middlewares=[_cors_middleware],
+        middlewares=[_cors_middleware, api_v1_error_middleware],
     )
 
     reconcile_task: asyncio.Task[None] | None = None
@@ -1588,6 +1599,13 @@ def create_app(
     app.router.add_delete("/api/generated-videos", handle_delete_generated_video)
     app.router.add_put("/api/generated-videos/thumbnail", handle_put_generated_video_thumbnail)
     app.router.add_post("/api/ai/generate-metadata", handle_ai_generate_metadata)
+
+    # Modular Local API v1 (`/api/v1/threads/*`, `/api/v1/tts/*`)
+    register_api_v1_routes(
+        app,
+        threads_service=threads_svc,
+        tts_service=tts_svc,
+    )
 
     app.router.add_get("/", handle_spa)
     app.router.add_get("/{tail:.*}", handle_spa)
