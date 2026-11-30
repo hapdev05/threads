@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
 
@@ -64,6 +65,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         return _run(args)
+    except FileNotFoundError:
+        logger.error("%s failed. Required file not found.", args.command)
+        return 2
+    except FileExistsError:
+        logger.error("%s failed. Choose a new destination or profile name.", args.command)
+        return 2
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        logger.error("%s failed. Check the UTF-8 JSON format.", args.command)
+        return 2
+    except OSError as exc:
+        logger.error("%s failed (%s). Check file permissions and storage.", args.command, type(exc).__name__)
+        return 2
     except ValueError as exc:
         logger.error("%s failed. %s", args.command, exc)
         return 2

@@ -44,7 +44,7 @@ class SettingsStore:
     def restore(self) -> None:
         snapshot = _read(self.backup_path)
         data = snapshot.get("settings")
-        if snapshot.get("version") != 1 or not isinstance(data, dict):
+        if type(snapshot.get("version")) is not int or snapshot["version"] != 1 or not isinstance(data, dict):
             raise ValueError("Invalid backup format")
         if not AppSettings.defaults().to_dict().keys() <= data.keys():
             raise ValueError("Incomplete backup")
@@ -69,7 +69,7 @@ class SettingsStore:
         """Merge validated preferences, retaining local-only settings."""
         data = _read(source)
         values = data.get("preferences")
-        if data.get("version") != 1 or not isinstance(values, dict) or not values:
+        if type(data.get("version")) is not int or data["version"] != 1 or not isinstance(values, dict) or not values:
             raise ValueError("Expected a version 1 preferences file")
         if values.keys() - PORTABLE - {"media"}:
             raise ValueError("Unsupported preference")
