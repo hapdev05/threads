@@ -4,10 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from .models import CommentMode, LayoutConfig, MediaConfig, PresetProfile, VoiceAssignMode
+from .settings_validation import normalize
 
 logger = logging.getLogger(__name__)
 
@@ -91,80 +94,73 @@ class AppSettings:
         }
 
     @classmethod
+    def defaults(cls) -> AppSettings:
+        sample_root = project_root() / "assets" / "sample_media"
+        return cls(
+            media=MediaConfig(
+                bg_video_dir=str(sample_root / "bg_grid"),
+                sub_video_dir=str(sample_root / "sub_videos"),
+                bgm_dir=str(sample_root / "bgm"),
+                sfx_dir=str(sample_root / "sfx"),
+            ),
+            presets=_default_presets(sample_root),
+        )
+
+    @classmethod
+    def from_dict(cls, raw: Any, *, strict: bool = False) -> AppSettings:
+        defaults = cls.defaults()
+        errors: list[str] = []
+        data = normalize(raw, defaults.to_dict(), errors)
+        if errors:
+            message = "Invalid settings fields: " + ", ".join(errors)
+            if strict:
+                raise ValueError(message)
+            logger.warning("%s. Using defaults for those fields.", message)
+        for name in ("bg_video_dir", "sub_video_dir", "bgm_dir", "sfx_dir"):
+            if not data["media"][name]:
+                data["media"][name] = getattr(defaults.media, name)
+        data["layout"] = LayoutConfig.from_dict(data["layout"])
+        data["media"] = MediaConfig.from_dict(data["media"])
+        data["presets"] = [PresetProfile.from_dict(p) for p in data["presets"]]
+        return cls(**data)
+
+    @classmethod
     def load(cls, path: Path | None = None) -> AppSettings:
         cfg_path = path or (project_root() / "user_data" / "settings.json")
-        sample_root = project_root() / "assets" / "sample_media"
-        default_media = MediaConfig(
-            bg_video_dir=str(sample_root / "bg_grid"),
-            sub_video_dir=str(sample_root / "sub_videos"),
-            bgm_dir=str(sample_root / "bgm"),
-            sfx_dir=str(sample_root / "sfx"),
-            bgm_enabled=True,
-            bgm_volume_pct=20,
-            sfx_enabled=False,
-            sfx_volume_pct=40,
-        )
-        if not cfg_path.exists():
-            inst = cls(media=default_media, presets=_default_presets(sample_root))
-            inst.save(cfg_path)
-            return inst
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            logger.warning("Failed to load settings from %s; using defaults: %s", cfg_path, exc)
-            return cls(media=default_media, presets=_default_presets(sample_root))
-
-        media = MediaConfig.from_dict(raw.get("media", {}))
-        if not media.bg_video_dir:
-            media.bg_video_dir = default_media.bg_video_dir
-        if not media.sub_video_dir:
-            media.sub_video_dir = default_media.sub_video_dir
-        if not media.bgm_dir:
-            media.bgm_dir = default_media.bgm_dir
-        if not media.sfx_dir:
-            media.sfx_dir = default_media.sfx_dir
-
-        presets_raw = raw.get("presets", [])
-        presets = [PresetProfile.from_dict(p) for p in presets_raw] if presets_raw else _default_presets(sample_root)
-
-        return cls(
-            theme=raw.get("theme", "dark"),
-            gemini_api_key=raw.get("gemini_api_key", ""),
-            gemini_model=raw.get("gemini_model", "gemini-2.5-flash"),
-            vieneu_endpoint=raw.get("vieneu_endpoint", ""),
-            vieneu_clone_ref_audio=raw.get("vieneu_clone_ref_audio", ""),
-            vieneu_clone_ref_text=raw.get("vieneu_clone_ref_text", ""),
-            capcut_device_json=raw.get("capcut_device_json", ""),
-            max_scrape_workers=int(raw.get("max_scrape_workers", 2)),
-            max_ai_workers=int(raw.get("max_ai_workers", 4)),
-            max_tts_workers=int(raw.get("max_tts_workers", 4)),
-            max_render_workers=int(raw.get("max_render_workers", 2)),
-            prefer_nvenc=bool(raw.get("prefer_nvenc", True)),
-            require_review_default=bool(raw.get("require_review_default", True)),
-            comment_mode=raw.get("comment_mode", CommentMode.TOP_LIKES_WITH_AUTHOR.value),
-            max_comments=int(raw.get("max_comments", 6)),
-            voice_speed=float(raw.get("voice_speed", 1.20)),
-            preview_voice_id=raw.get("preview_voice_id", "capcut:BV421_vivn_streaming"),
-            voice_assign_mode=raw.get("voice_assign_mode", VoiceAssignMode.RANDOM.value),
-            selected_voices=raw.get(
-                "selected_voices",
-                [
-                    "capcut:BV421_vivn_streaming",
-                    "capcut:BV075_streaming",
-                    "capcut:BV074_streaming",
-                    "edge:vi-VN-NamMinhNeural",
-                ],
-            ),
-            layout=LayoutConfig.from_dict(raw.get("layout", {})),
-            media=media,
-            presets=presets,
-            output_root=raw.get("output_root", ""),
-        )
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            inst = cls.defaults()
+            try:
+                inst.save(cfg_path)
+            except OSError as exc:
+                logger.warning("Failed to initialize settings at %s (%s)", cfg_path, type(exc).__name__)
+            return inst
+        except (OSError, ValueError, RecursionError) as exc:
+            logger.warning("Failed to load settings from %s (%s). Using defaults.", cfg_path, type(exc).__name__)
+            return cls.defaults()
+        return cls.from_dict(raw)
 
     def save(self, path: Path | None = None) -> None:
         cfg_path = path or (project_root() / "user_data" / "settings.json")
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        write_settings(cfg_path, self.to_dict())
+
+
+def write_settings(path: Path, data: dict[str, Any]) -> None:
+    """Replace a JSON file only after serialization and flush succeed."""
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".settings-", delete=False
+    )
+    try:
+        with temp:
+            temp.write(text)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 def _default_presets(sample_root: Path) -> list[PresetProfile]:
