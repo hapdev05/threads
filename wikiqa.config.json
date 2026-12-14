@@ -1,0 +1,22 @@
+{
+  "wiki_root": "docs/wiki",
+  "language": "vi",
+  "final_output_min_words": 100,
+  "final_output_max_words": 200,
+  "stale_days": {
+    "DETECTED": 14,
+    "TRIAGED": 14,
+    "PLAN_AGREED": 21,
+    "IN_PROGRESS": 7,
+    "PENDING_USER_TEST": 14,
+    "BLOCKED": 30,
+    "REOPENED": 7
+  },
+  "path_mappings": [
+    {"name":"frontend","patterns":["frontend/**","web/**","src/**","app/**","mobile/**"],"wiki":["02_ARCHITECTURE/FRONTEND.md","03_WORKFLOWS/USER_FLOWS.md","04_QUALITY/TEST_MATRIX.md"]},
+    {"name":"backend","patterns":["backend/**","server/**","api/**","services/**"],"wiki":["02_ARCHITECTURE/BACKEND.md","02_ARCHITECTURE/API_FLOW.md","04_QUALITY/TEST_MATRIX.md"]},
+    {"name":"database","patterns":["migrations/**","database/**","db/**","schema/**"],"wiki":["02_ARCHITECTURE/DATA_FLOW.md","04_QUALITY/RISKS.md","04_QUALITY/TEST_MATRIX.md"]},
+    {"name":"tests","patterns":["tests/**","**/*.test.*","**/*.spec.*","__tests__/**"],"wiki":["04_QUALITY/TEST_MATRIX.md"]},
+    {"name":"configuration","patterns":["*.json","*.toml","*.yaml","*.yml",".env.example"],"wiki":["02_ARCHITECTURE/SYSTEM_MAP.md","04_QUALITY/RISKS.md"]}
+  ]
+}
