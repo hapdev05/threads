@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from .models import CommentMode, LayoutConfig, MediaConfig, PresetProfile, VoiceAssignMode
+
+logger = logging.getLogger(__name__)
 
 
 def project_root() -> Path:
@@ -107,7 +110,8 @@ class AppSettings:
             return inst
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load settings from %s; using defaults: %s", cfg_path, exc)
             return cls(media=default_media, presets=_default_presets(sample_root))
 
         media = MediaConfig.from_dict(raw.get("media", {}))
